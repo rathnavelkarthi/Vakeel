@@ -124,6 +124,42 @@ export function withRequestTimeout(
   return { signal: controller.signal, cleanup: () => clearTimeout(timer) }
 }
 
+/**
+ * Aborts a streaming request only when the stream stalls. `idleMs` counts from
+ * the last byte received, so a long answer that keeps streaming is not cut off.
+ * `totalMs` is a hard cap for slow drips.
+ */
+export function withIdleTimeout(
+  signal: AbortSignal | undefined,
+  idleMs: number,
+  totalMs = Number.POSITIVE_INFINITY
+): { signal: AbortSignal; poke: () => void; cleanup: () => void } {
+  const controller = new AbortController()
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+  const arm = () => {
+    if (idleTimer !== undefined) clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => controller.abort(), idleMs)
+  }
+  arm()
+  const totalTimer = Number.isFinite(totalMs)
+    ? setTimeout(() => controller.abort(), totalMs)
+    : undefined
+  const onAbort = () => controller.abort()
+  if (signal) {
+    if (signal.aborted) controller.abort()
+    else signal.addEventListener('abort', onAbort, { once: true })
+  }
+  return {
+    signal: controller.signal,
+    poke: arm,
+    cleanup: () => {
+      if (idleTimer !== undefined) clearTimeout(idleTimer)
+      if (totalTimer !== undefined) clearTimeout(totalTimer)
+      if (signal) signal.removeEventListener('abort', onAbort)
+    },
+  }
+}
+
 const ENV_LLM_URL = (
   import.meta as unknown as { env?: Record<string, string | undefined> }
 )?.env?.VITE_LLM_API_URL?.trim()
@@ -249,7 +285,10 @@ export async function streamVakeelAI(
     WAKIL_MODES.find((m) => m.id === mode)?.upstreamModel || 'gpt-6.2-astra'
   const effectiveModel = fast ? WAKIL_MODES[2].upstreamModel : upstreamModel
   const maxTokens = fast ? 480 : 1400
-  const primaryTimeoutMs = fast ? 4500 : 8000
+  // Text answers can take a few seconds to start and longer to stream, so this
+  // is an idle limit, not a total limit. Voice keeps its tight budget.
+  const primaryTimeoutMs = fast ? 4500 : 15000
+  const totalTimeoutMs = fast ? 25000 : 55000
   const fallbackTimeoutMs = fast ? 6000 : 9000
   const attachedDocs = fast
     ? options.attachedDocs?.map((d) => ({
@@ -351,7 +390,7 @@ export async function streamVakeelAI(
     }
   }
 
-  const timed = withRequestTimeout(userSignal, primaryTimeoutMs)
+  const timed = withIdleTimeout(userSignal, primaryTimeoutMs, totalTimeoutMs)
 
   try {
     const res = await fetch(PROXY_CHAT_URL, {
@@ -361,6 +400,7 @@ export async function streamVakeelAI(
       body: JSON.stringify(requestPayload),
     })
 
+    timed.poke()
     const contentType = res.headers.get('content-type') || ''
     if (!res.ok || contentType.includes('text/html')) {
       throw new Error(
@@ -394,6 +434,7 @@ export async function streamVakeelAI(
     while (true) {
       const { value, done } = await reader.read()
       if (done) break
+      timed.poke()
       buffer += decoder.decode(value, { stream: true })
       const lines = buffer.split('\n')
       buffer = lines.pop() || ''
