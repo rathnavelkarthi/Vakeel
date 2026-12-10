@@ -417,6 +417,7 @@ export function LandingPage() {
             <a href="#how-it-works">How it works</a>
             <a href="#everyday">Scenarios</a>
             <a href="#find-a-lawyer">Advocates</a>
+            <Link to="/advocates/join">For lawyers</Link>
             <a href="#trust">Trust</a>
             <a href="#faqs">FAQs</a>
           </div>
@@ -529,6 +530,20 @@ export function LandingPage() {
                   {item.label}
                 </a>
               ))}
+              <Link
+                to="/advocates/join"
+                onClick={() => setMobileNavOpen(false)}
+                style={{
+                  fontSize: 15,
+                  color: 'var(--ink)',
+                  fontWeight: 500,
+                  minHeight: 44,
+                  display: 'flex',
+                  alignItems: 'center',
+                }}
+              >
+                For lawyers
+              </Link>
               <button
                 type="button"
                 onClick={() => {
@@ -1997,6 +2012,7 @@ export function LandingPage() {
                 DISCOVERY & ACCOUNT
               </div>
               <Link to="/app/advocates">Sample Advocates</Link>
+              <Link to="/advocates/join">Advocate Signup</Link>
               <Link to="/login">Log in / Demo Account</Link>
               <Link to="/onboarding">Onboarding</Link>
               <button

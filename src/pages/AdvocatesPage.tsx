@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { Dialog as BaseDialog } from '@base-ui/react/dialog'
 import { toast } from 'sonner'
 import {
@@ -325,6 +326,26 @@ export function AdvocatesPage() {
               consultation fees are shown upfront—no star ratings, promotional tags, or
               paid rankings (aligned with Bar Council of India Rule 36).
             </p>
+            <Link
+              to="/advocates/join"
+              className="pressable"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                marginTop: 12,
+                minHeight: 38,
+                padding: '0 14px',
+                borderRadius: 999,
+                border: '1px solid var(--line-lime)',
+                background: 'rgba(215,243,106,0.06)',
+                color: 'var(--lime)',
+                fontSize: 12,
+                fontWeight: 600,
+              }}
+            >
+              Are you an advocate? Apply to join the panel →
+            </Link>
           </div>
 
           {/* Canonical PracticeArea Filter Chips */}

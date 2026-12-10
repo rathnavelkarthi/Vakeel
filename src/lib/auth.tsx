@@ -17,6 +17,19 @@ import {
 } from './chatHelpers'
 import { LanguageMode, normalizeLanguageMode } from './i18n'
 import { classifyLegalScope } from './legalScope'
+import {
+  fetchCloudApplications,
+  LawyerApplication,
+  LawyerApplicationInput,
+  LawyerApplicationStatus,
+  mergeApplications,
+  pushApplication,
+  pushStatus,
+  readLocalApplications,
+  validateApplication,
+  writeLocalApplications,
+} from './lawyerApplications'
+import { cloudPing } from './supabaseRest'
 
 export interface UserAccount {
   email: string
@@ -29,6 +42,7 @@ export interface UserAccount {
   topic?: string
   isDemo?: boolean
   role?: 'user' | 'admin'
+  createdAt?: string
 }
 
 interface AuthContextValue {
@@ -79,6 +93,17 @@ interface AuthContextValue {
     requestId: string,
     status: LawyerRequest['status']
   ) => void
+  lawyerApplications: LawyerApplication[]
+  submitLawyerApplication: (
+    input: LawyerApplicationInput
+  ) => Promise<{ ok: boolean; error?: string; id?: string }>
+  updateLawyerApplicationStatus: (
+    id: string,
+    status: LawyerApplicationStatus,
+    note?: string
+  ) => void
+  refreshLawyerApplications: () => Promise<void>
+  cloudStatus: 'checking' | 'online' | 'offline'
 }
 
 const USERS_KEY = 'vakeel_users_v1'
@@ -98,6 +123,7 @@ function getStoredUsers(): UserAccount[] {
     plan: DEMO_CREDENTIALS.plan,
     isDemo: true,
     role: 'user',
+    createdAt: '2026-11-24T09:15:00.000Z',
   }
   const adminUser: UserAccount = {
     email: ADMIN_CREDENTIALS.email,
@@ -107,6 +133,7 @@ function getStoredUsers(): UserAccount[] {
     language: ADMIN_CREDENTIALS.language,
     plan: ADMIN_CREDENTIALS.plan,
     role: 'admin',
+    createdAt: '2026-11-20T06:30:00.000Z',
   }
   const seeded = [demoUser, adminUser]
   try {
@@ -192,6 +219,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [lawyerRequests, setLawyerRequests] = useState<LawyerRequest[]>(
     getInitialLawyerRequests
   )
+  const [lawyerApplications, setLawyerApplications] = useState<LawyerApplication[]>(
+    readLocalApplications
+  )
+  const [cloudStatus, setCloudStatus] = useState<'checking' | 'online' | 'offline'>(
+    'checking'
+  )
   const [languageMode, setLanguageModeState] = useState<LanguageMode>(() => {
     try {
       return normalizeLanguageMode(localStorage.getItem(LANG_KEY))
@@ -213,6 +246,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   casesRef.current = cases
   const lawyerRequestsRef = useRef(lawyerRequests)
   lawyerRequestsRef.current = lawyerRequests
+  const lawyerApplicationsRef = useRef(lawyerApplications)
+  lawyerApplicationsRef.current = lawyerApplications
   // Streamed tokens arrive far faster than a frame; coalesce them into one React
   // state update per animation frame so long replies don't stall the UI.
   const streamFrameRef = useRef<number | null>(null)
@@ -224,6 +259,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     getStoredUsers()
+    void refreshLawyerApplications()
     return () => {
       Object.values(abortControllers.current).forEach((c) => c.abort())
       if (streamFrameRef.current !== null) {
@@ -277,6 +313,80 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // ignore
     }
   }, [lawyerRequests])
+
+  useEffect(() => {
+    writeLocalApplications(lawyerApplications)
+  }, [lawyerApplications])
+
+  function setApplications(next: LawyerApplication[]) {
+    lawyerApplicationsRef.current = next
+    setLawyerApplications(next)
+  }
+
+  /** Pull the shared Supabase copy and merge it with this browser's copy. */
+  async function refreshLawyerApplications() {
+    const online = await cloudPing()
+    setCloudStatus(online ? 'online' : 'offline')
+    if (!online) return
+    const cloud = await fetchCloudApplications()
+    setApplications(mergeApplications(lawyerApplicationsRef.current, cloud))
+  }
+
+  async function submitLawyerApplication(input: LawyerApplicationInput) {
+    const errors = validateApplication(input)
+    const firstError = Object.values(errors)[0]
+    if (firstError) return { ok: false, error: firstError }
+
+    const draft: LawyerApplication = {
+      id: `app-${Date.now()}`,
+      fullName: input.fullName.trim(),
+      email: input.email.trim().toLowerCase(),
+      phone: input.phone.trim(),
+      barCouncilId: input.barCouncilId.trim(),
+      city: input.city.trim(),
+      practiceArea: input.practiceArea,
+      experienceYears: input.experienceYears,
+      languages: input.languages.trim(),
+      courts: input.courts.trim(),
+      feeAmount: input.feeAmount,
+      bio: input.bio.trim(),
+      status: 'NEW',
+      createdAt: new Date().toISOString(),
+      synced: false,
+    }
+    setApplications([draft, ...lawyerApplicationsRef.current])
+
+    const saved = await pushApplication(draft)
+    if (saved) {
+      setCloudStatus('online')
+      setApplications(
+        [saved, ...lawyerApplicationsRef.current.filter((a) => a.id !== draft.id)]
+      )
+      return { ok: true, id: saved.id }
+    }
+    setCloudStatus('offline')
+    return { ok: true, id: draft.id }
+  }
+
+  function updateLawyerApplicationStatus(
+    id: string,
+    status: LawyerApplicationStatus,
+    note?: string
+  ) {
+    setApplications(
+      lawyerApplicationsRef.current.map((a) =>
+        a.id === id
+          ? {
+              ...a,
+              status,
+              note: note === undefined ? a.note : note,
+              reviewedAt: new Date().toISOString(),
+            }
+          : a
+      )
+    )
+    void pushStatus(id, status, note)
+  }
 
   function login(email: string, password: string) {
     const users = getStoredUsers()
@@ -335,6 +445,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       language: 'English',
       plan: 'Free plan',
       role: 'user',
+      createdAt: new Date().toISOString(),
     }
     const nextUsers = [...users, newUser]
     try {
@@ -875,6 +986,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         lawyerRequests,
         assignAdvocatesToRequest,
         updateLawyerRequestStatus,
+        lawyerApplications,
+        submitLawyerApplication,
+        updateLawyerApplicationStatus,
+        refreshLawyerApplications,
+        cloudStatus,
       }}
     >
       {children}

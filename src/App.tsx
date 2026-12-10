@@ -29,6 +29,11 @@ const SearchLawPage = lazy(() =>
 const AdvocatesPage = lazy(() =>
   import('./pages/AdvocatesPage').then((m) => ({ default: m.AdvocatesPage }))
 )
+const LawyerSignupPage = lazy(() =>
+  import('./pages/LawyerSignupPage').then((m) => ({
+    default: m.LawyerSignupPage,
+  }))
+)
 
 function PageFallback() {
   return (
@@ -217,6 +222,11 @@ export function App() {
               <Route path="/search-law" element={<Navigate to="/app/search-law" replace />} />
               <Route path="/app/advocates" element={<AdvocatesPage />} />
               <Route path="/advocates" element={<Navigate to="/app/advocates" replace />} />
+              <Route path="/advocates/join" element={<LawyerSignupPage />} />
+              <Route
+                path="/lawyer-signup"
+                element={<Navigate to="/advocates/join" replace />}
+              />
               <Route path="/admin" element={<AdminRoute />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>

@@ -12,6 +12,8 @@ import {
   Plus,
   Scale,
   Search,
+  ShieldCheck,
+  UserRoundPlus,
 } from 'lucide-react'
 import { useAuth } from '../lib/auth'
 import { getTranslations } from '../lib/i18n'
@@ -104,6 +106,41 @@ export function CommandPalette() {
           <Command.Item className="vakeel-cmdk-item" onSelect={toggleLang}>
             <Languages size={15} strokeWidth={1.65} color="var(--lime)" aria-hidden="true" />
             <span>{t.command.switchLang}</span>
+          </Command.Item>
+
+          <Command.Item
+            className="vakeel-cmdk-item"
+            onSelect={() => {
+              setOpen(false)
+              navigate('/advocates/join')
+            }}
+          >
+            <UserRoundPlus size={15} strokeWidth={1.65} color="var(--lime)" aria-hidden="true" />
+            <span>Lawyer signup</span>
+          </Command.Item>
+
+          <Command.Item
+            className="vakeel-cmdk-item"
+            value="advocates directory panel"
+            onSelect={() => {
+              setOpen(false)
+              navigate('/app/advocates')
+            }}
+          >
+            <Scale size={15} strokeWidth={1.65} color="var(--muted)" aria-hidden="true" />
+            <span>Advocate directory</span>
+          </Command.Item>
+
+          <Command.Item
+            className="vakeel-cmdk-item"
+            value="admin dashboard applications review"
+            onSelect={() => {
+              setOpen(false)
+              navigate('/admin')
+            }}
+          >
+            <ShieldCheck size={15} strokeWidth={1.65} color="var(--muted)" aria-hidden="true" />
+            <span>Admin dashboard</span>
           </Command.Item>
 
           <Command.Item

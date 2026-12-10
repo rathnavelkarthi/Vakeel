@@ -876,3 +876,14 @@
     transition: none !important;
   }
 }
+
+/* Admin: small sync spinner (respects reduced motion) */
+@keyframes vakeel-spin {
+  to { transform: rotate(360deg); }
+}
+.spin-slow {
+  animation: vakeel-spin 1s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .spin-slow { animation: none; }
+}

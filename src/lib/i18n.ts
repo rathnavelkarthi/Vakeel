@@ -74,6 +74,7 @@ export interface AppTranslations {
     handsFreeOn: string
     handsFreeOff: string
     micGatedBadge: string
+    bargeInArmed: string
     statusIdle: string
     statusListening: string
     statusListeningManual: string
@@ -299,6 +300,7 @@ const ENGLISH_TRANSLATIONS: AppTranslations = {
     handsFreeOn: 'Hands-free on',
     handsFreeOff: 'Manual tap',
     micGatedBadge: 'Mic paused while speaking',
+    bargeInArmed: 'Interruption ready — just start talking',
     statusIdle: 'Start talking',
     statusListening: 'Listening… speak naturally',
     statusListeningManual: 'Listening… tap send when done',
@@ -593,6 +595,7 @@ const TAMIL_TRANSLATIONS: AppTranslations = {
     handsFreeOn: 'தானியங்கி இயக்கம்',
     handsFreeOff: 'கைமுறை தட்டல்',
     micGatedBadge: 'பேசும்போது மைக் நிறுத்தப்பட்டது',
+    bargeInArmed: 'குறுக்கிட தயார் — பேசத் தொடங்குங்கள்',
     statusIdle: 'பேசத் தொடங்குங்கள்',
     statusListening: 'கவனிக்கிறது… இயல்பாகப் பேசுங்கள்',
     statusListeningManual: 'கவனிக்கிறது… முடிந்ததும் அனுப்பவும்',

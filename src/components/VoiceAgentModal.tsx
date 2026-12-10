@@ -68,6 +68,12 @@ const SILENCE_END_MS = 1300
 const MAX_UTTERANCE_MS = 25000
 const IDLE_BUFFER_RESET_MS = 15000
 const ECHO_COOLDOWN_MS = 350
+// Hands-free barge-in: while Wakil speaks we keep a separate echo-cancelled mic
+// stream open and stop playback as soon as the user talks over it.
+const BARGE_IN_CALIBRATION_MS = 320
+const BARGE_IN_INTERVAL_MS = 60
+const BARGE_IN_RMS = 0.075
+const BARGE_IN_HOLD_MS = 380
 const MAX_NATIVE_TRANSIENT_RETRIES = 3
 const TRANSIENT_NATIVE_SPEECH_ERRORS = new Set([
   'No speech match',
@@ -130,6 +136,7 @@ export function VoiceAgentModal({
   const [fallbackText, setFallbackText] = useState('')
   const [micLevel, setMicLevel] = useState(0)
   const [elapsedSec, setElapsedSec] = useState(0)
+  const [bargeArmed, setBargeArmed] = useState(false)
 
   const openRef = useRef(open)
   openRef.current = open
@@ -169,6 +176,9 @@ export function VoiceAgentModal({
   const ttsUserStoppedRef = useRef(false)
   const ttsWatchdogRef = useRef<number | null>(null)
   const echoCooldownTimerRef = useRef<number | null>(null)
+  const bargeStreamRef = useRef<MediaStream | null>(null)
+  const bargeCtxRef = useRef<AudioContext | null>(null)
+  const bargeIntervalRef = useRef<number | null>(null)
   const srSilenceTimerRef = useRef<number | null>(null)
   const srRestartTimerRef = useRef<number | null>(null)
 
@@ -305,7 +315,118 @@ export function VoiceAgentModal({
     }
   }
 
+  function stopBargeInMonitor() {
+    if (bargeIntervalRef.current !== null) {
+      window.clearInterval(bargeIntervalRef.current)
+      bargeIntervalRef.current = null
+    }
+    if (bargeStreamRef.current) {
+      bargeStreamRef.current.getTracks().forEach((track) => {
+        track.enabled = false
+        track.stop()
+      })
+      bargeStreamRef.current = null
+    }
+    if (bargeCtxRef.current) {
+      bargeCtxRef.current.close().catch(() => {})
+      bargeCtxRef.current = null
+    }
+    setBargeArmed(false)
+  }
+
+  /**
+   * Listen for the user's voice during playback. Echo cancellation keeps the
+   * spoken reply out of the signal; a sustained loud level means barge-in.
+   */
+  async function startBargeInMonitor() {
+    if (typeof window === 'undefined' || typeof navigator === 'undefined') return
+    if (!handsFreeRef.current || mutedRef.current) return
+    if (!navigator.mediaDevices?.getUserMedia) return
+    if (bargeStreamRef.current) return
+    const Ctx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext
+    if (!Ctx) return
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+      })
+      if (
+        !openRef.current ||
+        phaseRef.current !== 'speaking' ||
+        mutedRef.current ||
+        !handsFreeRef.current
+      ) {
+        stream.getTracks().forEach((track) => track.stop())
+        return
+      }
+      const ctx = new Ctx()
+      await ctx.resume().catch(() => {})
+      const src = ctx.createMediaStreamSource(stream)
+      const analyser = ctx.createAnalyser()
+      analyser.fftSize = 512
+      src.connect(analyser)
+      bargeStreamRef.current = stream
+      bargeCtxRef.current = ctx
+      setBargeArmed(true)
+
+      const bins = new Uint8Array(analyser.fftSize)
+      const startedAt = performance.now()
+      let floor = 0.02
+      let loudSince: number | null = null
+
+      bargeIntervalRef.current = window.setInterval(() => {
+        if (!openRef.current || phaseRef.current !== 'speaking' || mutedRef.current) {
+          return
+        }
+        analyser.getByteTimeDomainData(bins)
+        let sumSq = 0
+        for (let i = 0; i < bins.length; i++) {
+          const norm = (bins[i] - 128) / 128
+          sumSq += norm * norm
+        }
+        const rms = Math.sqrt(sumSq / bins.length)
+        const now = performance.now()
+        if (now - startedAt < BARGE_IN_CALIBRATION_MS) {
+          // Learn the playback/room floor, but never let it climb too high.
+          floor = Math.min(0.05, Math.max(floor, rms))
+          return
+        }
+        const threshold = Math.max(BARGE_IN_RMS, floor * 2.2)
+        if (rms >= threshold) {
+          loudSince = loudSince ?? now
+          if (now - loudSince >= BARGE_IN_HOLD_MS) triggerBargeIn()
+        } else {
+          loudSince = null
+        }
+      }, BARGE_IN_INTERVAL_MS)
+    } catch {
+      stopBargeInMonitor()
+    }
+  }
+
+  /** Stop the spoken reply and start listening immediately. */
+  function triggerBargeIn() {
+    if (!openRef.current) return
+    stopBargeInMonitor()
+    ttsUserStoppedRef.current = true
+    stopAudioPlayback()
+    clearEchoCooldownTimer()
+    setMicGatedSafe(false)
+    setLiveTranscript('')
+    setErrorNote('')
+    setPhaseSafe('idle')
+    void startListening()
+  }
+
   function stopAudioPlayback() {
+    stopBargeInMonitor()
     clearTtsWatchdog()
     clearEchoCooldownTimer()
     if (ttsAbortRef.current) {
@@ -621,6 +742,7 @@ export function VoiceAgentModal({
     stopCaptureHandles()
     stopAudioPlayback()
     setPhaseSafe('speaking')
+    void startBargeInMonitor()
 
     const ctrl = new AbortController()
     ttsUserStoppedRef.current = false
@@ -1171,11 +1293,8 @@ export function VoiceAgentModal({
     } else if (phaseRef.current === 'listening') {
       void finishListening()
     } else if (phaseRef.current === 'speaking') {
-      // Manual barge-in: immediately stop TTS, clear cooldown, un-gate mic, and listen
-      stopAudioPlayback()
-      clearEchoCooldownTimer()
-      setMicGatedSafe(false)
-      void startListening()
+      // Manual barge-in: stop TTS, clear cooldown, un-gate mic, and listen.
+      triggerBargeIn()
     }
   }
 
@@ -1431,7 +1550,9 @@ export function VoiceAgentModal({
                   className="chip chip-lime"
                   style={{ fontSize: 10.5 }}
                 >
-                  {t.voice.micGatedBadge}
+                  {phase === 'speaking' && bargeArmed
+                    ? t.voice.bargeInArmed
+                    : t.voice.micGatedBadge}
                 </span>
               )}
 
