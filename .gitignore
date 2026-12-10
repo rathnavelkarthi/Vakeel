@@ -1,0 +1,33 @@
+# dependencies
+node_modules/
+
+# build output
+dist/
+build/
+release/
+*.tsbuildinfo
+
+# env files
+.env
+.env.*
+!.env.example
+
+# app and tooling state
+.freebuff/
+supabase/.temp/
+.vscode/
+.idea/
+*.log
+
+# Android build output
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
+
+# archives
+site.zip
+
+# OS files
+.DS_Store
+Thumbs.db
