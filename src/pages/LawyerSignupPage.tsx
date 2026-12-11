@@ -15,7 +15,12 @@ import {
 } from 'lucide-react'
 import { PRACTICE_AREAS, PracticeArea } from '../data/mockData'
 import { useAuth } from '../lib/auth'
-import { validateApplication } from '../lib/lawyerApplications'
+import {
+  fetchApplicationByToken,
+  isCloudApplicationId,
+  lastSubmittedToken,
+  validateApplication,
+} from '../lib/lawyerApplications'
 import { BrandMark } from '../components/BrandMark'
 import { AmbientBackdrop } from '../components/AmbientBackdrop'
 import '../styles/app.css'
@@ -126,12 +131,20 @@ export function LawyerSignupPage() {
     setStatus('')
     setSaving(true)
     const res = await submitLawyerApplication(input)
-    setSaving(false)
     if (!res.ok) {
+      setSaving(false)
       setStatus(res.error || 'Could not save your application.')
       return
     }
-    setReference(res.id || null)
+    const id = res.id || ''
+    // The row can be written even when the insert returned nothing readable.
+    // Present the token to read the cloud row back before falling back to the
+    // local draft id, so a saved application never looks like a lost one.
+    const token = lastSubmittedToken()
+    const cloudRow =
+      !isCloudApplicationId(id) && token ? await fetchApplicationByToken(token) : null
+    setSaving(false)
+    setReference(cloudRow?.id || id || null)
   }
 
   return (

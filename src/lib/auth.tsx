@@ -1,4 +1,12 @@
-import React, { createContext, useContext, useEffect, useRef, useState } from 'react'
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import {
   ADMIN_CREDENTIALS,
   CaseDocument,
@@ -45,13 +53,15 @@ export interface UserAccount {
   createdAt?: string
 }
 
-interface AuthContextValue {
+/**
+ * Identity and session preferences. Nothing here changes while a reply
+ * streams, so this half of the surface stays reference-stable for the whole of
+ * a stream.
+ */
+export interface IdentityContextValue {
   user: Omit<UserAccount, 'password'> | null
   isGuest: boolean
   isAdmin: boolean
-  cases: CaseFile[]
-  activeCaseId: string
-  setActiveCaseId: (id: string) => void
   selectedModel: WakilModeId
   setSelectedModel: (m: WakilModeId) => void
   languageMode: LanguageMode
@@ -63,6 +73,16 @@ interface AuthContextValue {
   signup: (email: string, password: string) => { ok: boolean; error?: string }
   logout: () => void
   updateProfile: (patch: Partial<Omit<UserAccount, 'password' | 'email'>>) => void
+}
+
+/**
+ * Cases, messages, and every record hanging off them. This is the half that
+ * churns at animation-frame cadence while a reply streams.
+ */
+export interface CasesContextValue {
+  cases: CaseFile[]
+  activeCaseId: string
+  setActiveCaseId: (id: string) => void
   createCaseFromPrompt: (prompt: string, docs?: CaseDocument[]) => CaseFile
   renameCase: (caseId: string, title: string) => void
   deleteCase: (caseId: string) => void
@@ -106,12 +126,19 @@ interface AuthContextValue {
   cloudStatus: 'checking' | 'online' | 'offline'
 }
 
+/** The single object shape `useAuth()` has always returned. */
+type AuthContextValue = IdentityContextValue & CasesContextValue
+
 const USERS_KEY = 'vakeel_users_v1'
 const SESSION_KEY = 'vakeel_session_v1'
 const CASES_KEY = 'vakeel_cases_v2'
 const MODEL_KEY = 'vakeel_model_v1'
 const LANG_KEY = 'vakeel_lang_v1'
 const LAWYER_REQUESTS_KEY = 'vakeel_lawyer_requests_v1'
+// Streamed replies patch `cases` at animation-frame cadence. Persisting every
+// frame is the biggest main-thread stall in the app, so writes are coalesced
+// behind a trailing idle window while a stream is in flight.
+const CASES_FLUSH_IDLE_MS = 400
 
 function getStoredUsers(): UserAccount[] {
   const demoUser: UserAccount = {
@@ -195,7 +222,33 @@ function getInitialLawyerRequests(): LawyerRequest[] {
   }
 }
 
-const AuthContext = createContext<AuthContextValue | null>(null)
+/**
+ * Serialise one case exactly the way JSON.stringify would emit it as an array
+ * element, so a hand-assembled array stays byte-identical to the old
+ * `JSON.stringify(cases)` payload.
+ */
+function serializeCase(item: CaseFile): string {
+  const json: string | undefined = JSON.stringify(item)
+  return json === undefined ? 'null' : json
+}
+
+const IdentityContext = createContext<IdentityContextValue | null>(null)
+const CasesContext = createContext<CasesContextValue | null>(null)
+
+/**
+ * id -> every position holding that id. Recording all positions rather than
+ * just the first keeps an indexed write byte-for-byte identical to the array
+ * scan it replaces, even if a duplicate id ever sneaks in.
+ */
+function indexById(items: { id: string }[]): Map<string, number[]> {
+  const index = new Map<string, number[]>()
+  for (let i = 0; i < items.length; i++) {
+    const bucket = index.get(items[i].id)
+    if (bucket) bucket.push(i)
+    else index.set(items[i].id, [i])
+  }
+  return index
+}
 
 /** Sanitized account list for the local admin dashboard (never exposes passwords). */
 export function listAccounts(): Omit<UserAccount, 'password'>[] {
@@ -234,13 +287,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return 'English'
   })
 
-  function setLanguageMode(next: LanguageMode) {
+  const setLanguageMode = useCallback((next: LanguageMode) => {
     setLanguageModeState(normalizeLanguageMode(next))
-  }
+  }, [])
 
-  function toggleLanguage() {
+  const toggleLanguage = useCallback(() => {
     setLanguageModeState((prev) => (prev === 'English' ? 'Tamil' : 'English'))
-  }
+  }, [])
+
   const abortControllers = useRef<Record<string, AbortController>>({})
   const casesRef = useRef(cases)
   casesRef.current = cases
@@ -248,25 +302,92 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   lawyerRequestsRef.current = lawyerRequests
   const lawyerApplicationsRef = useRef(lawyerApplications)
   lawyerApplicationsRef.current = lawyerApplications
+
   // Streamed tokens arrive far faster than a frame; coalesce them into one React
-  // state update per animation frame so long replies don't stall the UI.
-  const streamFrameRef = useRef<number | null>(null)
-  const streamPatchRef = useRef<{
-    caseId: string
-    msgId: string
-    patch: Partial<ChatMessage>
+  // state update per animation frame so long replies don't stall the UI. The
+  // slot is keyed by case id so two cases streaming at once never overwrite
+  // each other's pending patch or cancel each other's frame.
+  const streamFramesRef = useRef<Map<string, number>>(new Map())
+  const streamPatchesRef = useRef<
+    Map<string, { msgId: string; patch: Partial<ChatMessage> }>
+  >(new Map())
+
+  // O(1) patch lookup. Each index is only ever trusted while it still describes
+  // the exact array it was built from; any other array forces a rebuild, so a
+  // stale index can never write to the wrong position.
+  const caseLookupRef = useRef<{
+    array: CaseFile[]
+    index: Map<string, number[]>
   } | null>(null)
+  const messageLookupRef = useRef<
+    Map<string, { array: ChatMessage[]; index: Map<string, number[]> }>
+  >(new Map())
+
+  /** Drop one case's coalesced frame and pending patch, leaving other cases alone. */
+  const cancelStreamFrame = useCallback((caseId: string) => {
+    const handle = streamFramesRef.current.get(caseId)
+    if (handle !== undefined) {
+      cancelAnimationFrame(handle)
+      streamFramesRef.current.delete(caseId)
+    }
+    streamPatchesRef.current.delete(caseId)
+  }, [])
+
+  // Persistence is split into a dirty check plus a per-case serialisation cache
+  // so an unchanged case is never re-stringified and an unchanged list is never
+  // written at all. The stored payload stays byte-identical to
+  // JSON.stringify(cases) under the same single key.
+  const casesFlushTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const writtenCases = useRef<CaseFile[] | null>(null)
+  const serializedCases = useRef<Map<CaseFile, string>>(new Map())
+
+  const flushCases = useCallback(() => {
+    if (casesFlushTimer.current !== null) {
+      clearTimeout(casesFlushTimer.current)
+      casesFlushTimer.current = null
+    }
+    const list = casesRef.current
+    const previous = writtenCases.current
+    // Nothing changed since the last successful write — skip the write entirely.
+    if (previous !== null && previous.length === list.length) {
+      let unchanged = true
+      for (let i = 0; i < list.length; i++) {
+        if (previous[i] !== list[i]) {
+          unchanged = false
+          break
+        }
+      }
+      if (unchanged) return
+    }
+    // Re-serialise only the case objects whose identity changed, then rebuild the
+    // one array by hand so the bytes match JSON.stringify(cases) exactly.
+    const cache = serializedCases.current
+    const next = new Map<CaseFile, string>()
+    const parts: string[] = []
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i]
+      const cached = cache.get(item)
+      const json = cached !== undefined ? cached : serializeCase(item)
+      next.set(item, json)
+      parts.push(json)
+    }
+    serializedCases.current = next
+    try {
+      localStorage.setItem(CASES_KEY, '[' + parts.join(',') + ']')
+      writtenCases.current = list.slice()
+    } catch {
+      // ignore — leave writtenCases untouched so the next flush retries
+    }
+  }, [])
 
   useEffect(() => {
     getStoredUsers()
     void refreshLawyerApplications()
     return () => {
       Object.values(abortControllers.current).forEach((c) => c.abort())
-      if (streamFrameRef.current !== null) {
-        cancelAnimationFrame(streamFrameRef.current)
-        streamFrameRef.current = null
-      }
-      streamPatchRef.current = null
+      streamFramesRef.current.forEach((handle) => cancelAnimationFrame(handle))
+      streamFramesRef.current.clear()
+      streamPatchesRef.current.clear()
     }
   }, [])
 
@@ -299,12 +420,39 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [user])
 
   useEffect(() => {
-    try {
-      localStorage.setItem(CASES_KEY, JSON.stringify(cases))
-    } catch {
-      // ignore
+    const streaming = Object.values(pendingCases).some(Boolean)
+    if (!streaming) {
+      // No stream in flight: a single user edit is rare and cheap, so land it now.
+      flushCases()
+      return
     }
-  }, [cases])
+    const timer = setTimeout(() => {
+      casesFlushTimer.current = null
+      flushCases()
+    }, CASES_FLUSH_IDLE_MS)
+    casesFlushTimer.current = timer
+    return () => {
+      clearTimeout(timer)
+      if (casesFlushTimer.current === timer) casesFlushTimer.current = null
+    }
+  }, [cases, pendingCases])
+
+  // A debounced write must never be lost when the tab is backgrounded or closed.
+  useEffect(() => {
+    const flushOnPageHide = () => {
+      flushCases()
+    }
+    const flushOnHidden = () => {
+      if (document.visibilityState === 'hidden') flushCases()
+    }
+    window.addEventListener('pagehide', flushOnPageHide)
+    document.addEventListener('visibilitychange', flushOnHidden)
+    return () => {
+      window.removeEventListener('pagehide', flushOnPageHide)
+      document.removeEventListener('visibilitychange', flushOnHidden)
+      flushCases()
+    }
+  }, [])
 
   useEffect(() => {
     try {
@@ -318,77 +466,79 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     writeLocalApplications(lawyerApplications)
   }, [lawyerApplications])
 
-  function setApplications(next: LawyerApplication[]) {
+  const setApplications = useCallback((next: LawyerApplication[]) => {
     lawyerApplicationsRef.current = next
     setLawyerApplications(next)
-  }
+  }, [])
 
   /** Pull the shared Supabase copy and merge it with this browser's copy. */
-  async function refreshLawyerApplications() {
+  const refreshLawyerApplications = useCallback(async () => {
     const online = await cloudPing()
     setCloudStatus(online ? 'online' : 'offline')
     if (!online) return
     const cloud = await fetchCloudApplications()
     setApplications(mergeApplications(lawyerApplicationsRef.current, cloud))
-  }
+  }, [setApplications])
 
-  async function submitLawyerApplication(input: LawyerApplicationInput) {
-    const errors = validateApplication(input)
-    const firstError = Object.values(errors)[0]
-    if (firstError) return { ok: false, error: firstError }
+  const submitLawyerApplication = useCallback(
+    async (input: LawyerApplicationInput) => {
+      const errors = validateApplication(input)
+      const firstError = Object.values(errors)[0]
+      if (firstError) return { ok: false, error: firstError }
 
-    const draft: LawyerApplication = {
-      id: `app-${Date.now()}`,
-      fullName: input.fullName.trim(),
-      email: input.email.trim().toLowerCase(),
-      phone: input.phone.trim(),
-      barCouncilId: input.barCouncilId.trim(),
-      city: input.city.trim(),
-      practiceArea: input.practiceArea,
-      experienceYears: input.experienceYears,
-      languages: input.languages.trim(),
-      courts: input.courts.trim(),
-      feeAmount: input.feeAmount,
-      bio: input.bio.trim(),
-      status: 'NEW',
-      createdAt: new Date().toISOString(),
-      synced: false,
-    }
-    setApplications([draft, ...lawyerApplicationsRef.current])
+      const draft: LawyerApplication = {
+        id: `app-${Date.now()}`,
+        fullName: input.fullName.trim(),
+        email: input.email.trim().toLowerCase(),
+        phone: input.phone.trim(),
+        barCouncilId: input.barCouncilId.trim(),
+        city: input.city.trim(),
+        practiceArea: input.practiceArea,
+        experienceYears: input.experienceYears,
+        languages: input.languages.trim(),
+        courts: input.courts.trim(),
+        feeAmount: input.feeAmount,
+        bio: input.bio.trim(),
+        status: 'NEW',
+        createdAt: new Date().toISOString(),
+        synced: false,
+      }
+      setApplications([draft, ...lawyerApplicationsRef.current])
 
-    const saved = await pushApplication(draft)
-    if (saved) {
-      setCloudStatus('online')
+      const saved = await pushApplication(draft)
+      if (saved) {
+        setCloudStatus('online')
+        setApplications(
+          [saved, ...lawyerApplicationsRef.current.filter((a) => a.id !== draft.id)]
+        )
+        return { ok: true, id: saved.id }
+      }
+      setCloudStatus('offline')
+      return { ok: true, id: draft.id }
+    },
+    [setApplications]
+  )
+
+  const updateLawyerApplicationStatus = useCallback(
+    (id: string, status: LawyerApplicationStatus, note?: string) => {
       setApplications(
-        [saved, ...lawyerApplicationsRef.current.filter((a) => a.id !== draft.id)]
+        lawyerApplicationsRef.current.map((a) =>
+          a.id === id
+            ? {
+                ...a,
+                status,
+                note: note === undefined ? a.note : note,
+                reviewedAt: new Date().toISOString(),
+              }
+            : a
+        )
       )
-      return { ok: true, id: saved.id }
-    }
-    setCloudStatus('offline')
-    return { ok: true, id: draft.id }
-  }
+      void pushStatus(id, status, note)
+    },
+    [setApplications]
+  )
 
-  function updateLawyerApplicationStatus(
-    id: string,
-    status: LawyerApplicationStatus,
-    note?: string
-  ) {
-    setApplications(
-      lawyerApplicationsRef.current.map((a) =>
-        a.id === id
-          ? {
-              ...a,
-              status,
-              note: note === undefined ? a.note : note,
-              reviewedAt: new Date().toISOString(),
-            }
-          : a
-      )
-    )
-    void pushStatus(id, status, note)
-  }
-
-  function login(email: string, password: string) {
+  const login = useCallback((email: string, password: string) => {
     const users = getStoredUsers()
     const match = users.find(
       (u) =>
@@ -406,27 +556,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       match.email.toLowerCase() === ADMIN_CREDENTIALS.email.toLowerCase()
     setUser({ ...safeUser, role: isAdminEmail ? 'admin' : safeUser.role || 'user' })
     return { ok: true }
-  }
+  }, [])
 
-  function loginAsDemo() {
+  const loginAsDemo = useCallback(() => {
     const users = getStoredUsers()
     const demo = users.find(
       (u) => u.email.toLowerCase() === DEMO_CREDENTIALS.email
     )!
     const { password: _pw, ...safeUser } = demo
     setUser({ ...safeUser, role: safeUser.role || 'user' })
-  }
+  }, [])
 
-  function loginAsAdmin() {
+  const loginAsAdmin = useCallback(() => {
     const users = getStoredUsers()
     const admin = users.find(
       (u) => u.email.toLowerCase() === ADMIN_CREDENTIALS.email
     )!
     const { password: _pw, ...safeUser } = admin
     setUser({ ...safeUser, role: 'admin' })
-  }
+  }, [])
 
-  function signup(email: string, password: string) {
+  const signup = useCallback((email: string, password: string) => {
     const users = getStoredUsers()
     const cleanEmail = email.trim().toLowerCase()
     if (users.some((u) => u.email.toLowerCase() === cleanEmail)) {
@@ -456,94 +606,100 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const { password: _pw, ...safeUser } = newUser
     setUser(safeUser)
     return { ok: true }
-  }
+  }, [])
 
-  function logout() {
+  const logout = useCallback(() => {
     setUser(null)
-  }
+  }, [])
 
-  function updateProfile(patch: Partial<Omit<UserAccount, 'password' | 'email'>>) {
-    const normalizedLang =
-      patch.language !== undefined
-        ? normalizeLanguageMode(patch.language)
-        : undefined
-    if (normalizedLang) {
-      setLanguageMode(normalizedLang)
-    }
-    const cleanPatch =
-      normalizedLang !== undefined ? { ...patch, language: normalizedLang } : patch
-    setUser((prev) => {
-      if (!prev) {
-        return {
-          email: '',
-          name: cleanPatch.name?.trim() || 'Guest',
-          city: cleanPatch.city?.trim() || 'Mumbai, Maharashtra',
-          language: cleanPatch.language || languageMode,
-          plan: 'Local guest',
-          purpose: cleanPatch.purpose,
-          topic: cleanPatch.topic,
-          role: 'user',
-        }
+  const updateProfile = useCallback(
+    (patch: Partial<Omit<UserAccount, 'password' | 'email'>>) => {
+      const normalizedLang =
+        patch.language !== undefined
+          ? normalizeLanguageMode(patch.language)
+          : undefined
+      if (normalizedLang) {
+        setLanguageMode(normalizedLang)
       }
-      const updated = { ...prev, ...cleanPatch }
-      if (prev.email) {
-        try {
-          const users = getStoredUsers().map((u) =>
-            u.email.toLowerCase() === prev.email.toLowerCase()
-              ? { ...u, ...cleanPatch }
-              : u
-          )
-          localStorage.setItem(USERS_KEY, JSON.stringify(users))
-        } catch {
-          // ignore
+      const cleanPatch =
+        normalizedLang !== undefined ? { ...patch, language: normalizedLang } : patch
+      setUser((prev) => {
+        if (!prev) {
+          return {
+            email: '',
+            name: cleanPatch.name?.trim() || 'Guest',
+            city: cleanPatch.city?.trim() || 'Mumbai, Maharashtra',
+            language: cleanPatch.language || languageMode,
+            plan: 'Local guest',
+            purpose: cleanPatch.purpose,
+            topic: cleanPatch.topic,
+            role: 'user',
+          }
         }
+        const updated = { ...prev, ...cleanPatch }
+        if (prev.email) {
+          try {
+            const users = getStoredUsers().map((u) =>
+              u.email.toLowerCase() === prev.email.toLowerCase()
+                ? { ...u, ...cleanPatch }
+                : u
+            )
+            localStorage.setItem(USERS_KEY, JSON.stringify(users))
+          } catch {
+            // ignore
+          }
+        }
+        return updated
+      })
+    },
+    [languageMode, setLanguageMode]
+  )
+
+  const createCaseFromPrompt = useCallback(
+    (prompt: string, docs: CaseDocument[] = []): CaseFile => {
+      const meta = inferCaseMeta(prompt)
+      const nowTime = new Date().toLocaleTimeString([], {
+        hour: 'numeric',
+        minute: '2-digit',
+      })
+      const newCase: CaseFile = {
+        id: `case-${Date.now()}`,
+        title: meta.title,
+        city: meta.city,
+        status: 'OPEN',
+        matter: meta.matter,
+        locationLabel: `${meta.city}, India`,
+        amountLabel: meta.amountLabel,
+        strengthScore: meta.strengthScore,
+        strengthLabel: meta.strengthLabel,
+        limitation: '3 years',
+        nextStep: meta.nextStep,
+        forum: meta.forum,
+        documents: docs,
+        whatTheySee: [
+          'Your question, summarised',
+          ...docs.map((d) => d.name),
+          'No phone number or email until you confirm',
+        ],
+        messages: [
+          {
+            id: `msg-u-${Date.now()}`,
+            role: 'user',
+            content: prompt.trim(),
+            timestamp: `TODAY · ${nowTime.toUpperCase()}`,
+          },
+        ],
       }
-      return updated
-    })
-  }
+      const nextCases = [newCase, ...casesRef.current]
+      casesRef.current = nextCases
+      setCases(nextCases)
+      setActiveCaseId(newCase.id)
+      return newCase
+    },
+    []
+  )
 
-  function createCaseFromPrompt(prompt: string, docs: CaseDocument[] = []): CaseFile {
-    const meta = inferCaseMeta(prompt)
-    const nowTime = new Date().toLocaleTimeString([], {
-      hour: 'numeric',
-      minute: '2-digit',
-    })
-    const newCase: CaseFile = {
-      id: `case-${Date.now()}`,
-      title: meta.title,
-      city: meta.city,
-      status: 'OPEN',
-      matter: meta.matter,
-      locationLabel: `${meta.city}, India`,
-      amountLabel: meta.amountLabel,
-      strengthScore: meta.strengthScore,
-      strengthLabel: meta.strengthLabel,
-      limitation: '3 years',
-      nextStep: meta.nextStep,
-      forum: meta.forum,
-      documents: docs,
-      whatTheySee: [
-        'Your question, summarised',
-        ...docs.map((d) => d.name),
-        'No phone number or email until you confirm',
-      ],
-      messages: [
-        {
-          id: `msg-u-${Date.now()}`,
-          role: 'user',
-          content: prompt.trim(),
-          timestamp: `TODAY · ${nowTime.toUpperCase()}`,
-        },
-      ],
-    }
-    const nextCases = [newCase, ...casesRef.current]
-    casesRef.current = nextCases
-    setCases(nextCases)
-    setActiveCaseId(newCase.id)
-    return newCase
-  }
-
-  function renameCase(caseId: string, title: string) {
+  const renameCase = useCallback((caseId: string, title: string) => {
     const clean = title.trim()
     if (!clean) return
     setCases((prev) => {
@@ -551,22 +707,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       casesRef.current = next
       return next
     })
-  }
+  }, [])
 
-  function deleteCase(caseId: string) {
-    abortControllers.current[caseId]?.abort()
-    setCases((prev) => {
-      const filtered = prev.filter((c) => c.id !== caseId)
-      const next = filtered.length > 0 ? filtered : INITIAL_CASES
-      casesRef.current = next
-      if (activeCaseId === caseId) {
-        setActiveCaseId(next[0].id)
-      }
-      return next
-    })
-  }
+  const deleteCase = useCallback(
+    (caseId: string) => {
+      abortControllers.current[caseId]?.abort()
+      // The per-case message index and any coalesced frame for this case are
+      // dead weight once the case is gone.
+      cancelStreamFrame(caseId)
+      messageLookupRef.current.delete(caseId)
+      setCases((prev) => {
+        const filtered = prev.filter((c) => c.id !== caseId)
+        const next = filtered.length > 0 ? filtered : INITIAL_CASES
+        casesRef.current = next
+        if (activeCaseId === caseId) {
+          setActiveCaseId(next[0].id)
+        }
+        return next
+      })
+    },
+    [activeCaseId, cancelStreamFrame]
+  )
 
-  function appendMessage(caseId: string, msg: ChatMessage) {
+  const appendMessage = useCallback((caseId: string, msg: ChatMessage) => {
     setCases((prev) => {
       const next = prev.map((c) =>
         c.id === caseId ? { ...c, messages: [...c.messages, msg] } : c
@@ -574,356 +737,189 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       casesRef.current = next
       return next
     })
-  }
+  }, [])
 
-  function setMessageReaction(
-    caseId: string,
-    msgId: string,
-    reaction: 'up' | 'down' | undefined
-  ) {
-    setCases((prev) => {
-      const next = prev.map((c) =>
-        c.id === caseId
-          ? {
-              ...c,
-              messages: c.messages.map((m) => {
-                if (m.id !== msgId) return m
-                const nextReaction =
-                  reaction === undefined
-                    ? undefined
-                    : m.reaction === reaction
-                    ? undefined
-                    : reaction
-                return { ...m, reaction: nextReaction }
-              }),
+  const setMessageReaction = useCallback(
+    (caseId: string, msgId: string, reaction: 'up' | 'down' | undefined) => {
+      setCases((prev) => {
+        const next = prev.map((c) =>
+          c.id === caseId
+            ? {
+                ...c,
+                messages: c.messages.map((m) => {
+                  if (m.id !== msgId) return m
+                  const nextReaction =
+                    reaction === undefined
+                      ? undefined
+                      : m.reaction === reaction
+                      ? undefined
+                      : reaction
+                  return { ...m, reaction: nextReaction }
+                }),
+              }
+            : c
+        )
+        casesRef.current = next
+        return next
+      })
+    },
+    []
+  )
+
+  /**
+   * Same output as the `prev.map` / `messages.map` scan this replaces, but the
+   * target positions come from an id index instead of a walk, so a streamed
+   * token costs a hash lookup rather than one pass per case and per message.
+   * The index is carried to the arrays it just produced because a patch never
+   * reorders or renames, and it is thrown away whenever it no longer describes
+   * the array it is about to be used on.
+   */
+  const applyMessagePatch = useCallback(
+    (caseId: string, msgId: string, patch: Partial<ChatMessage>) => {
+      setCases((prev) => {
+        let caseLookup = caseLookupRef.current
+        if (!caseLookup || caseLookup.array !== prev) {
+          caseLookup = { array: prev, index: indexById(prev) }
+          caseLookupRef.current = caseLookup
+        }
+        const caseHits = caseLookup.index.get(caseId)
+        if (!caseHits) return prev
+
+        const next = prev.slice()
+        // A patch that rewrites `id` invalidates the message index, so it must
+        // not be carried forward.
+        const keepsIds = patch.id === undefined || patch.id === msgId
+        for (const caseAt of caseHits) {
+          const target = prev[caseAt]
+          let messageLookup = messageLookupRef.current.get(caseId)
+          if (!messageLookup || messageLookup.array !== target.messages) {
+            messageLookup = {
+              array: target.messages,
+              index: indexById(target.messages),
             }
-          : c
-      )
-      casesRef.current = next
-      return next
-    })
-  }
-
-  function applyMessagePatch(
-    caseId: string,
-    msgId: string,
-    patch: Partial<ChatMessage>
-  ) {
-    setCases((prev) => {
-      const next = prev.map((c) =>
-        c.id === caseId
-          ? {
-              ...c,
-              messages: c.messages.map((m) =>
-                m.id === msgId ? { ...m, ...patch } : m
-              ),
+          }
+          const messages = target.messages.slice()
+          const messageHits = messageLookup.index.get(msgId)
+          if (messageHits) {
+            for (const messageAt of messageHits) {
+              messages[messageAt] = { ...messages[messageAt], ...patch }
             }
-          : c
-      )
-      casesRef.current = next
-      return next
-    })
-  }
+          }
+          next[caseAt] = { ...target, messages }
+          if (keepsIds) {
+            messageLookupRef.current.set(caseId, {
+              array: messages,
+              index: messageLookup.index,
+            })
+          } else {
+            messageLookupRef.current.delete(caseId)
+          }
+        }
+        caseLookupRef.current = { array: next, index: caseLookup.index }
+        casesRef.current = next
+        return next
+      })
+    },
+    []
+  )
 
-  function updateMessageContent(
-    caseId: string,
-    msgId: string,
-    patch: Partial<ChatMessage>
-  ) {
-    streamPatchRef.current = { caseId, msgId, patch }
-    if (streamFrameRef.current !== null) return
-    if (typeof requestAnimationFrame !== 'function') {
-      const pending = streamPatchRef.current
-      streamPatchRef.current = null
-      if (pending) applyMessagePatch(pending.caseId, pending.msgId, pending.patch)
-      return
-    }
-    streamFrameRef.current = requestAnimationFrame(() => {
-      streamFrameRef.current = null
-      const pending = streamPatchRef.current
-      streamPatchRef.current = null
-      if (pending) applyMessagePatch(pending.caseId, pending.msgId, pending.patch)
-    })
-  }
+  const updateMessageContent = useCallback(
+    (caseId: string, msgId: string, patch: Partial<ChatMessage>) => {
+      streamPatchesRef.current.set(caseId, { msgId, patch })
+      if (streamFramesRef.current.has(caseId)) return
+      if (typeof requestAnimationFrame !== 'function') {
+        const pending = streamPatchesRef.current.get(caseId)
+        streamPatchesRef.current.delete(caseId)
+        if (pending) applyMessagePatch(caseId, pending.msgId, pending.patch)
+        return
+      }
+      const handle = requestAnimationFrame(() => {
+        streamFramesRef.current.delete(caseId)
+        const pending = streamPatchesRef.current.get(caseId)
+        streamPatchesRef.current.delete(caseId)
+        if (pending) applyMessagePatch(caseId, pending.msgId, pending.patch)
+      })
+      streamFramesRef.current.set(caseId, handle)
+    },
+    [applyMessagePatch]
+  )
 
   // Final updates must land immediately — drop any coalesced frame still pending.
-  function commitMessagePatch(
-    caseId: string,
-    msgId: string,
-    patch: Partial<ChatMessage>
-  ) {
-    if (streamFrameRef.current !== null) {
-      cancelAnimationFrame(streamFrameRef.current)
-      streamFrameRef.current = null
-    }
-    streamPatchRef.current = null
-    applyMessagePatch(caseId, msgId, patch)
-  }
+  const commitMessagePatch = useCallback(
+    (caseId: string, msgId: string, patch: Partial<ChatMessage>) => {
+      cancelStreamFrame(caseId)
+      applyMessagePatch(caseId, msgId, patch)
+    },
+    [applyMessagePatch, cancelStreamFrame]
+  )
 
-  function stopGenerating(caseId: string) {
+  const stopGenerating = useCallback((caseId: string) => {
     abortControllers.current[caseId]?.abort()
     setPendingCases((prev) => ({ ...prev, [caseId]: false }))
-  }
+  }, [])
 
   // A user asking for a lawyer ("apply", "need a lawyer", etc.) creates a request
   // that the admin can review and route to advocates from the guidance panel.
-  function recordLawyerRequest(caseId: string, message: string): LawyerRequest | null {
-    const alreadyOpen = lawyerRequestsRef.current.some(
-      (r) => r.caseId === caseId && (r.status === 'NEW' || r.status === 'REVIEWING')
-    )
-    if (alreadyOpen) return null
+  const recordLawyerRequest = useCallback(
+    (caseId: string, message: string): LawyerRequest | null => {
+      const alreadyOpen = lawyerRequestsRef.current.some(
+        (r) => r.caseId === caseId && (r.status === 'NEW' || r.status === 'REVIEWING')
+      )
+      if (alreadyOpen) return null
 
-    const currentCase = casesRef.current.find((c) => c.id === caseId)
-    const request: LawyerRequest = {
-      id: `req-${Date.now()}`,
-      caseId,
-      caseTitle: currentCase?.title || 'New legal chat',
-      matter: currentCase?.matter || 'General legal enquiry',
-      city: currentCase?.city || 'India',
-      userEmail: user?.email || 'guest@local',
-      userName: user?.name || 'Guest',
-      message: message.trim(),
-      status: 'NEW',
-      createdAt: new Date().toISOString(),
-      assignedAdvocateIds: [],
-    }
-    const next = [request, ...lawyerRequestsRef.current]
-    lawyerRequestsRef.current = next
-    setLawyerRequests(next)
-    return request
-  }
-
-  function assignAdvocatesToRequest(
-    requestId: string,
-    advocateIds: string[],
-    note?: string
-  ) {
-    const next = lawyerRequestsRef.current.map((r) =>
-      r.id === requestId
-        ? {
-            ...r,
-            status: 'ROUTED' as const,
-            assignedAdvocateIds: advocateIds,
-            note: note?.trim() || r.note,
-            routedAt: new Date().toISOString(),
-          }
-        : r
-    )
-    lawyerRequestsRef.current = next
-    setLawyerRequests(next)
-  }
-
-  function updateLawyerRequestStatus(
-    requestId: string,
-    status: LawyerRequest['status']
-  ) {
-    const next = lawyerRequestsRef.current.map((r) =>
-      r.id === requestId ? { ...r, status } : r
-    )
-    lawyerRequestsRef.current = next
-    setLawyerRequests(next)
-  }
-
-  async function sendUserMessage(
-    caseId: string,
-    text: string,
-    overrideHistory?: ChatMessage[],
-    options?: { voiceMode?: boolean }
-  ): Promise<{ reply: string; aborted?: boolean }> {
-    const clean = text.trim()
-    if (!clean) return { reply: '' }
-
-    const currentCase = casesRef.current.find((c) => c.id === caseId)
-    const nowTime = new Date().toLocaleTimeString([], {
-      hour: 'numeric',
-      minute: '2-digit',
-    })
-
-    const baseMessages = overrideHistory || currentCase?.messages || []
-    const scopeCheck = classifyLegalScope(
-      clean,
-      baseMessages.map((m) => ({ role: m.role, content: m.content }))
-    )
-
-    // Smart auto-retitle: if the case still has a generic greeting title, update metadata from the first real legal message
-    if (
-      currentCase &&
-      (currentCase.title === 'New legal chat' || isGreetingOnly(currentCase.title)) &&
-      !isGreetingOnly(clean) &&
-      scopeCheck.allowed &&
-      scopeCheck.category === 'legal'
-    ) {
-      const meta = inferCaseMeta(clean)
-      updateCaseMeta(caseId, {
-        title: meta.title,
-        city: meta.city,
-        matter: meta.matter,
-        locationLabel: `${meta.city}, India`,
-        amountLabel: meta.amountLabel,
-        forum: meta.forum,
-        nextStep: meta.nextStep,
-        strengthScore: meta.strengthScore,
-        strengthLabel: meta.strengthLabel,
-      })
-    }
-
-    let lastNonCardMsg: ChatMessage | undefined
-    for (let i = baseMessages.length - 1; i >= 0; i--) {
-      if (baseMessages[i].kind === 'lawyer-request') continue
-      lastNonCardMsg = baseMessages[i]
-      break
-    }
-
-    const lastIsSameUser =
-      lastNonCardMsg !== undefined &&
-      lastNonCardMsg.role === 'user' &&
-      lastNonCardMsg.content === clean
-
-    const historyForApi = (lastIsSameUser
-      ? baseMessages.map((m) => ({ role: m.role, content: m.content }))
-      : [
-          ...baseMessages.map((m) => ({ role: m.role, content: m.content })),
-          { role: 'user' as const, content: clean },
-        ]
-    ).slice(-24) // keep requests small — older turns rarely change the answer
-
-    if (!lastIsSameUser) {
-      appendMessage(caseId, {
-        id: `msg-u-${Date.now()}`,
-        role: 'user',
-        content: clean,
-        timestamp: `TODAY · ${nowTime.toUpperCase()}`,
-      })
-    }
-
-    const lawyerRequestConfirmText =
-      languageMode === 'Tamil'
-        ? 'வழக்கறிஞருக்கான உங்கள் கோரிக்கை பதிவு செய்யப்பட்டுள்ளது. எங்கள் வக்கீல் குழு இந்த வழக்கை ஆய்வு செய்து தகுந்த வழக்கறிஞரை இணைக்கும்.'
-        : 'Your request for an advocate has been recorded. The Vakeel team will review this case and route a suitable lawyer from our guidance panel.'
-
-    if (!overrideHistory && detectLawyerRequest(clean)) {
-      const request = recordLawyerRequest(caseId, clean)
-      if (request) {
-        appendMessage(caseId, {
-          id: `msg-req-${Date.now()}`,
-          role: 'assistant',
-          content: lawyerRequestConfirmText,
-          timestamp: `TODAY · ${nowTime.toUpperCase()}`,
-          kind: 'lawyer-request',
-          requestId: request.id,
-        })
+      const currentCase = casesRef.current.find((c) => c.id === caseId)
+      const request: LawyerRequest = {
+        id: `req-${Date.now()}`,
+        caseId,
+        caseTitle: currentCase?.title || 'New legal chat',
+        matter: currentCase?.matter || 'General legal enquiry',
+        city: currentCase?.city || 'India',
+        userEmail: user?.email || 'guest@local',
+        userName: user?.name || 'Guest',
+        message: message.trim(),
+        status: 'NEW',
+        createdAt: new Date().toISOString(),
+        assignedAdvocateIds: [],
       }
-    }
+      const next = [request, ...lawyerRequestsRef.current]
+      lawyerRequestsRef.current = next
+      setLawyerRequests(next)
+      return request
+    },
+    [user]
+  )
 
-    // A bare "apply" / "need a lawyer" is handled entirely by the request
-    // workflow above — no need to send a non-legal prompt to the model.
-    if (!overrideHistory && isLawyerRequestOnly(clean)) {
-      return {
-        reply: lawyerRequestConfirmText,
-      }
-    }
+  const assignAdvocatesToRequest = useCallback(
+    (requestId: string, advocateIds: string[], note?: string) => {
+      const next = lawyerRequestsRef.current.map((r) =>
+        r.id === requestId
+          ? {
+              ...r,
+              status: 'ROUTED' as const,
+              assignedAdvocateIds: advocateIds,
+              note: note?.trim() || r.note,
+              routedAt: new Date().toISOString(),
+            }
+          : r
+      )
+      lawyerRequestsRef.current = next
+      setLawyerRequests(next)
+    },
+    []
+  )
 
-    const assistantMsgId = `msg-a-${Date.now()}`
-    appendMessage(caseId, {
-      id: assistantMsgId,
-      role: 'assistant',
-      content: '',
-      timestamp: `TODAY · ${nowTime.toUpperCase()}`,
-      modelUsed: selectedModel,
-    })
+  const updateLawyerRequestStatus = useCallback(
+    (requestId: string, status: LawyerRequest['status']) => {
+      const next = lawyerRequestsRef.current.map((r) =>
+        r.id === requestId ? { ...r, status } : r
+      )
+      lawyerRequestsRef.current = next
+      setLawyerRequests(next)
+    },
+    []
+  )
 
-    abortControllers.current[caseId]?.abort()
-    const controller = new AbortController()
-    abortControllers.current[caseId] = controller
-
-    setPendingCases((prev) => ({ ...prev, [caseId]: true }))
-    try {
-      const result = await streamVakeelAI(historyForApi, {
-        model: selectedModel,
-        language: languageMode,
-        attachedDocs: currentCase?.documents || [],
-        voiceMode: Boolean(options?.voiceMode),
-        callbacks: {
-          signal: controller.signal,
-          onToken: (partial) => {
-            updateMessageContent(caseId, assistantMsgId, { content: partial })
-          },
-        },
-      })
-
-      if (result.aborted) {
-        if (streamFrameRef.current !== null) {
-          cancelAnimationFrame(streamFrameRef.current)
-          streamFrameRef.current = null
-        }
-        streamPatchRef.current = null
-        setCases((prev) =>
-          prev.map((c) =>
-            c.id === caseId
-              ? {
-                  ...c,
-                  messages: c.messages.map((m) =>
-                    m.id === assistantMsgId && !m.content.trim()
-                      ? { ...m, content: '*Generation stopped.*' }
-                      : m
-                  ),
-                }
-              : c
-          )
-        )
-        return { reply: '', aborted: true }
-      } else {
-        commitMessagePatch(caseId, assistantMsgId, {
-          content: result.reply,
-          citations: result.citations,
-          modelUsed: result.modelUsed,
-        })
-        return { reply: result.reply, aborted: false }
-      }
-    } finally {
-      setPendingCases((prev) => ({ ...prev, [caseId]: false }))
-    }
-  }
-
-  async function regenerateLastReply(caseId: string) {
-    const currentCase = casesRef.current.find((c) => c.id === caseId)
-    if (!currentCase || pendingCases[caseId]) return
-    const msgs = [...currentCase.messages]
-    if (msgs.length === 0) return
-
-    let lastUserIdx = -1
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      if (msgs[i].role === 'user') {
-        lastUserIdx = i
-        break
-      }
-    }
-    if (lastUserIdx === -1) return
-    const lastUser = msgs[lastUserIdx]
-
-    // Preserve kind === 'lawyer-request' system cards and pop only the trailing
-    // standard assistant analysis message after the last user prompt.
-    let removeIdx = -1
-    for (let i = msgs.length - 1; i > lastUserIdx; i--) {
-      if (msgs[i].role === 'assistant' && msgs[i].kind !== 'lawyer-request') {
-        removeIdx = i
-        break
-      }
-    }
-    if (removeIdx !== -1) {
-      msgs.splice(removeIdx, 1)
-    }
-
-    casesRef.current = casesRef.current.map((c) =>
-      c.id === caseId ? { ...c, messages: msgs } : c
-    )
-    setCases((prev) =>
-      prev.map((c) => (c.id === caseId ? { ...c, messages: msgs } : c))
-    )
-    await sendUserMessage(caseId, lastUser.content, msgs)
-  }
-
-  function addDocumentToCase(caseId: string, doc: CaseDocument) {
+  const addDocumentToCase = useCallback((caseId: string, doc: CaseDocument) => {
     setCases((prev) => {
       const next = prev.map((c) =>
         c.id === caseId
@@ -942,64 +938,348 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       casesRef.current = next
       return next
     })
-  }
+  }, [])
 
-  function updateCaseMeta(caseId: string, patch: Partial<CaseFile>) {
+  const updateCaseMeta = useCallback((caseId: string, patch: Partial<CaseFile>) => {
     setCases((prev) => {
       const next = prev.map((c) => (c.id === caseId ? { ...c, ...patch } : c))
       casesRef.current = next
       return next
     })
-  }
+  }, [])
+
+  const sendUserMessage = useCallback(
+    async (
+      caseId: string,
+      text: string,
+      overrideHistory?: ChatMessage[],
+      options?: { voiceMode?: boolean }
+    ): Promise<{ reply: string; aborted?: boolean }> => {
+      const clean = text.trim()
+      if (!clean) return { reply: '' }
+
+      const currentCase = casesRef.current.find((c) => c.id === caseId)
+      const nowTime = new Date().toLocaleTimeString([], {
+        hour: 'numeric',
+        minute: '2-digit',
+      })
+
+      const baseMessages = overrideHistory || currentCase?.messages || []
+      const scopeCheck = classifyLegalScope(
+        clean,
+        baseMessages.map((m) => ({ role: m.role, content: m.content }))
+      )
+
+      // Smart auto-retitle: if the case still has a generic greeting title, update metadata from the first real legal message
+      if (
+        currentCase &&
+        (currentCase.title === 'New legal chat' || isGreetingOnly(currentCase.title)) &&
+        !isGreetingOnly(clean) &&
+        scopeCheck.allowed &&
+        scopeCheck.category === 'legal'
+      ) {
+        const meta = inferCaseMeta(clean)
+        updateCaseMeta(caseId, {
+          title: meta.title,
+          city: meta.city,
+          matter: meta.matter,
+          locationLabel: `${meta.city}, India`,
+          amountLabel: meta.amountLabel,
+          forum: meta.forum,
+          nextStep: meta.nextStep,
+          strengthScore: meta.strengthScore,
+          strengthLabel: meta.strengthLabel,
+        })
+      }
+
+      let lastNonCardMsg: ChatMessage | undefined
+      for (let i = baseMessages.length - 1; i >= 0; i--) {
+        if (baseMessages[i].kind === 'lawyer-request') continue
+        lastNonCardMsg = baseMessages[i]
+        break
+      }
+
+      const lastIsSameUser =
+        lastNonCardMsg !== undefined &&
+        lastNonCardMsg.role === 'user' &&
+        lastNonCardMsg.content === clean
+
+      const historyForApi = (lastIsSameUser
+        ? baseMessages.map((m) => ({ role: m.role, content: m.content }))
+        : [
+            ...baseMessages.map((m) => ({ role: m.role, content: m.content })),
+            { role: 'user' as const, content: clean },
+          ]
+      ).slice(-24) // keep requests small — older turns rarely change the answer
+
+      if (!lastIsSameUser) {
+        appendMessage(caseId, {
+          id: `msg-u-${Date.now()}`,
+          role: 'user',
+          content: clean,
+          timestamp: `TODAY · ${nowTime.toUpperCase()}`,
+        })
+      }
+
+      const lawyerRequestConfirmText =
+        languageMode === 'Tamil'
+          ? 'வழக்கறிஞருக்கான உங்கள் கோரிக்கை பதிவு செய்யப்பட்டுள்ளது. எங்கள் வக்கீல் குழு இந்த வழக்கை ஆய்வு செய்து தகுந்த வழக்கறிஞரை இணைக்கும்.'
+          : 'Your request for an advocate has been recorded. The Vakeel team will review this case and route a suitable lawyer from our guidance panel.'
+
+      if (!overrideHistory && detectLawyerRequest(clean)) {
+        const request = recordLawyerRequest(caseId, clean)
+        if (request) {
+          appendMessage(caseId, {
+            id: `msg-req-${Date.now()}`,
+            role: 'assistant',
+            content: lawyerRequestConfirmText,
+            timestamp: `TODAY · ${nowTime.toUpperCase()}`,
+            kind: 'lawyer-request',
+            requestId: request.id,
+          })
+        }
+      }
+
+      // A bare "apply" / "need a lawyer" is handled entirely by the request
+      // workflow above — no need to send a non-legal prompt to the model.
+      if (!overrideHistory && isLawyerRequestOnly(clean)) {
+        return {
+          reply: lawyerRequestConfirmText,
+        }
+      }
+
+      const assistantMsgId = `msg-a-${Date.now()}`
+      appendMessage(caseId, {
+        id: assistantMsgId,
+        role: 'assistant',
+        content: '',
+        timestamp: `TODAY · ${nowTime.toUpperCase()}`,
+        modelUsed: selectedModel,
+      })
+
+      abortControllers.current[caseId]?.abort()
+      const controller = new AbortController()
+      abortControllers.current[caseId] = controller
+
+      setPendingCases((prev) => ({ ...prev, [caseId]: true }))
+      try {
+        const result = await streamVakeelAI(historyForApi, {
+          model: selectedModel,
+          language: languageMode,
+          attachedDocs: currentCase?.documents || [],
+          voiceMode: Boolean(options?.voiceMode),
+          callbacks: {
+            signal: controller.signal,
+            onToken: (partial) => {
+              updateMessageContent(caseId, assistantMsgId, { content: partial })
+            },
+          },
+        })
+
+        if (result.aborted) {
+          // Only this case's slot is dropped — a second case may still be mid-frame.
+          cancelStreamFrame(caseId)
+          setCases((prev) =>
+            prev.map((c) =>
+              c.id === caseId
+                ? {
+                    ...c,
+                    messages: c.messages.map((m) =>
+                      m.id === assistantMsgId && !m.content.trim()
+                        ? { ...m, content: '*Generation stopped.*' }
+                        : m
+                    ),
+                  }
+                : c
+            )
+          )
+          return { reply: '', aborted: true }
+        } else {
+          commitMessagePatch(caseId, assistantMsgId, {
+            content: result.reply,
+            citations: result.citations,
+            modelUsed: result.modelUsed,
+          })
+          return { reply: result.reply, aborted: false }
+        }
+      } finally {
+        setPendingCases((prev) => ({ ...prev, [caseId]: false }))
+      }
+    },
+    [
+      languageMode,
+      selectedModel,
+      appendMessage,
+      updateCaseMeta,
+      updateMessageContent,
+      commitMessagePatch,
+      cancelStreamFrame,
+      recordLawyerRequest,
+    ]
+  )
+
+  const regenerateLastReply = useCallback(
+    async (caseId: string) => {
+      const currentCase = casesRef.current.find((c) => c.id === caseId)
+      if (!currentCase || pendingCases[caseId]) return
+      const msgs = [...currentCase.messages]
+      if (msgs.length === 0) return
+
+      let lastUserIdx = -1
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        if (msgs[i].role === 'user') {
+          lastUserIdx = i
+          break
+        }
+      }
+      if (lastUserIdx === -1) return
+      const lastUser = msgs[lastUserIdx]
+
+      // Preserve kind === 'lawyer-request' system cards and pop only the trailing
+      // standard assistant analysis message after the last user prompt.
+      let removeIdx = -1
+      for (let i = msgs.length - 1; i > lastUserIdx; i--) {
+        if (msgs[i].role === 'assistant' && msgs[i].kind !== 'lawyer-request') {
+          removeIdx = i
+          break
+        }
+      }
+      if (removeIdx !== -1) {
+        msgs.splice(removeIdx, 1)
+      }
+
+      casesRef.current = casesRef.current.map((c) =>
+        c.id === caseId ? { ...c, messages: msgs } : c
+      )
+      setCases((prev) =>
+        prev.map((c) => (c.id === caseId ? { ...c, messages: msgs } : c))
+      )
+      await sendUserMessage(caseId, lastUser.content, msgs)
+    },
+    [pendingCases, sendUserMessage]
+  )
+
+  // Both halves are memoized, so neither context value changes identity unless
+  // something it actually exposes changed. A reply streaming into `cases` no
+  // longer churns the identity value, and a login no longer churns the cases one.
+  const identityValue = useMemo<IdentityContextValue>(
+    () => ({
+      user,
+      isGuest: !user,
+      isAdmin: user?.role === 'admin',
+      selectedModel,
+      setSelectedModel,
+      languageMode,
+      setLanguageMode,
+      toggleLanguage,
+      login,
+      loginAsDemo,
+      loginAsAdmin,
+      signup,
+      logout,
+      updateProfile,
+    }),
+    [
+      user,
+      selectedModel,
+      setSelectedModel,
+      languageMode,
+      setLanguageMode,
+      toggleLanguage,
+      login,
+      loginAsDemo,
+      loginAsAdmin,
+      signup,
+      logout,
+      updateProfile,
+    ]
+  )
+
+  const casesValue = useMemo<CasesContextValue>(
+    () => ({
+      cases,
+      activeCaseId,
+      setActiveCaseId,
+      createCaseFromPrompt,
+      renameCase,
+      deleteCase,
+      appendMessage,
+      setMessageReaction,
+      sendUserMessage,
+      regenerateLastReply,
+      stopGenerating,
+      pendingCases,
+      addDocumentToCase,
+      updateCaseMeta,
+      lawyerRequests,
+      assignAdvocatesToRequest,
+      updateLawyerRequestStatus,
+      lawyerApplications,
+      submitLawyerApplication,
+      updateLawyerApplicationStatus,
+      refreshLawyerApplications,
+      cloudStatus,
+    }),
+    [
+      cases,
+      activeCaseId,
+      setActiveCaseId,
+      createCaseFromPrompt,
+      renameCase,
+      deleteCase,
+      appendMessage,
+      setMessageReaction,
+      sendUserMessage,
+      regenerateLastReply,
+      stopGenerating,
+      pendingCases,
+      addDocumentToCase,
+      updateCaseMeta,
+      lawyerRequests,
+      assignAdvocatesToRequest,
+      updateLawyerRequestStatus,
+      lawyerApplications,
+      submitLawyerApplication,
+      updateLawyerApplicationStatus,
+      refreshLawyerApplications,
+      cloudStatus,
+    ]
+  )
 
   return (
-    <AuthContext.Provider
-      value={{
-        user,
-        isGuest: !user,
-        isAdmin: user?.role === 'admin',
-        cases,
-        activeCaseId,
-        setActiveCaseId,
-        selectedModel,
-        setSelectedModel,
-        languageMode,
-        setLanguageMode,
-        toggleLanguage,
-        login,
-        loginAsDemo,
-        loginAsAdmin,
-        signup,
-        logout,
-        updateProfile,
-        createCaseFromPrompt,
-        renameCase,
-        deleteCase,
-        appendMessage,
-        setMessageReaction,
-        sendUserMessage,
-        regenerateLastReply,
-        stopGenerating,
-        pendingCases,
-        addDocumentToCase,
-        updateCaseMeta,
-        lawyerRequests,
-        assignAdvocatesToRequest,
-        updateLawyerRequestStatus,
-        lawyerApplications,
-        submitLawyerApplication,
-        updateLawyerApplicationStatus,
-        refreshLawyerApplications,
-        cloudStatus,
-      }}
-    >
-      {children}
-    </AuthContext.Provider>
+    <IdentityContext.Provider value={identityValue}>
+      <CasesContext.Provider value={casesValue}>
+        {children}
+      </CasesContext.Provider>
+    </IdentityContext.Provider>
   )
 }
 
-export function useAuth() {
-  const ctx = useContext(AuthContext)
-  if (!ctx) throw new Error('useAuth must be used inside AuthProvider')
-  return ctx
+/** Identity half only — never re-renders while a reply streams. */
+export function useAuthIdentity(): IdentityContextValue {
+  const identity = useContext(IdentityContext)
+  if (!identity) throw new Error('useAuth must be used inside AuthProvider')
+  return identity
+}
+
+/** Cases half only — the half that changes while a reply streams. */
+export function useAuthCases(): CasesContextValue {
+  const casesValue = useContext(CasesContext)
+  if (!casesValue) throw new Error('useAuth must be used inside AuthProvider')
+  return casesValue
+}
+
+/**
+ * Unchanged public surface: the same 36 keys, composed from the two contexts
+ * behind one memoized object so no consumer has to move.
+ */
+export function useAuth(): AuthContextValue {
+  const identity = useContext(IdentityContext)
+  const casesValue = useContext(CasesContext)
+  const value = useMemo<AuthContextValue | null>(
+    () => (identity && casesValue ? { ...identity, ...casesValue } : null),
+    [identity, casesValue]
+  )
+  if (!value) throw new Error('useAuth must be used inside AuthProvider')
+  return value
 }

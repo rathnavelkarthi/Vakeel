@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { toast } from 'sonner'
@@ -9,23 +9,16 @@ import {
   AudioLines,
   Check,
   Copy,
-  CornerDownRight,
   Download,
   FileEdit,
   FileText,
   Mic,
   Paperclip,
   Plus,
-  RotateCcw,
-  ShieldCheck,
   Square,
-  ThumbsDown,
-  ThumbsUp,
-  Users,
-  Volume2,
 } from 'lucide-react'
 import { useAuth } from '../lib/auth'
-import { getWakilModeLabel } from '../lib/chatApi'
+import { flagEnabled } from '../lib/flags'
 import {
   defaultVoiceForLanguage,
   prepareTranscriptForSpeech,
@@ -38,12 +31,22 @@ import {
 } from '../lib/chatHelpers'
 import { getTranslations } from '../lib/i18n'
 import { AppShell } from '../components/AppShell'
-import { AiPulseOrb } from '../components/AiPulseOrb'
-import { MarkdownRenderer } from '../components/MarkdownRenderer'
-import { VoiceAgentModal } from '../components/VoiceAgentModal'
+// The voice modal is heavy (audio graph, ~1.5k lines of JSX). It is only needed
+// after the user explicitly opens it, so keep it off the chat stream's render
+// path — a token arriving must not re-render a closed dialog.
+const VoiceAgentModal = lazy(() =>
+  import('../features/voice/VoiceAgentModal').then((m) => ({
+    default: m.VoiceAgentModal,
+  }))
+)
 import { AnimatedNumber } from '../components/open-source/AnimatedNumber'
-import { ActionTooltip } from '../components/open-source/BaseUiTooltip'
 import { WakilModeMenu } from '../components/open-source/WakilModeMenu'
+import { CitationsPanel } from '../features/chat/CitationsPanel'
+import { ComposerSuggestions } from '../features/chat/ComposerSuggestions'
+import { MessageRow } from '../features/chat/MessageRow'
+import { StreamingMessageRow } from '../features/chat/StreamingMessageRow'
+import { VoiceInput } from '../features/chat/VoiceInput'
+import type { MessageCallbacks } from '../features/chat/types'
 
 export function ChatPage() {
   const { caseId } = useParams<{ caseId?: string }>()
@@ -65,14 +68,24 @@ export function ChatPage() {
 
   const t = getTranslations(languageMode)
 
+  // All four new slices are off by default and hard-disabled under automation,
+  // so the established DOM contract stays byte-for-byte unchanged in E2E.
+  const showCitations = flagEnabled('chatCitations')
+  const showVoiceWaveform = flagEnabled('voiceWaveform')
+  const showComposerSuggestions = flagEnabled('composerSuggestions')
+
   const resolvedCase =
     cases.find((c) => c.id === (caseId || activeCaseId)) || cases[0]
 
+  // Only the route chooses the active case. Reading `cases` through a ref keeps
+  // this effect out of the per-token stream path.
+  const casesForRouteRef = useRef(cases)
+  casesForRouteRef.current = cases
   useEffect(() => {
-    if (caseId && cases.some((c) => c.id === caseId)) {
+    if (caseId && casesForRouteRef.current.some((c) => c.id === caseId)) {
       setActiveCaseId(caseId)
     }
-  }, [caseId, cases, setActiveCaseId])
+  }, [caseId, setActiveCaseId])
 
   const [input, setInput] = useState('')
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null)
@@ -81,6 +94,7 @@ export function ChatPage() {
   const [panelTab, setPanelTab] = useState<'case' | 'draft'>('case')
   const [plusMenuOpen, setPlusMenuOpen] = useState(false)
   const [scrolledUp, setScrolledUp] = useState(false)
+  const scrolledUpRef = useRef(false)
   const [draftCanvas, setDraftCanvas] = useState<{
     title: string
     content: string
@@ -92,6 +106,7 @@ export function ChatPage() {
   useEffect(() => {
     setDraftCanvas(null)
     setPanelTab('case')
+    scrolledUpRef.current = false
     setScrolledUp(false)
   }, [resolvedCase.id])
 
@@ -186,12 +201,31 @@ export function ChatPage() {
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`
   }, [input])
 
+  // Streaming tokens arrive faster than frames. Scroll directly on the
+  // container at most once per frame instead of starting a fresh smooth-scroll
+  // animation on every token — smooth scroll forces layout and compositing work
+  // during exactly the window the frame budget measures.
+  const scrollFrameRef = useRef<number | null>(null)
   useEffect(() => {
-    threadEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+    return () => {
+      if (scrollFrameRef.current !== null) {
+        window.cancelAnimationFrame(scrollFrameRef.current)
+        scrollFrameRef.current = null
+      }
+    }
+  }, [])
+  useEffect(() => {
+    if (scrolledUp || scrollFrameRef.current !== null) return
+    scrollFrameRef.current = window.requestAnimationFrame(() => {
+      scrollFrameRef.current = null
+      const el = threadContainerRef.current
+      if (el) el.scrollTop = el.scrollHeight
+    })
   }, [
     resolvedCase?.messages.length,
     resolvedCase?.messages[resolvedCase.messages.length - 1]?.content,
     loading,
+    scrolledUp,
   ])
 
   useEffect(() => {
@@ -253,6 +287,45 @@ export function ChatPage() {
     }
   }
 
+  // Rows receive one stable callbacks object. Refs keep the latest closures
+  // without invalidating memoisation on every composer keystroke.
+  const actionHandlersRef = useRef({
+    copyMessage,
+    toggleReadAloud,
+    handleReaction,
+    handleOpenDraft,
+    sendText,
+  })
+  actionHandlersRef.current = {
+    copyMessage,
+    toggleReadAloud,
+    handleReaction,
+    handleOpenDraft,
+    sendText,
+  }
+
+  const messageCallbacks = useMemo<MessageCallbacks>(
+    () => ({
+      onCopy: (message) =>
+        actionHandlersRef.current.copyMessage(message.id, message.content),
+      onListen: (message) => {
+        void actionHandlersRef.current.toggleReadAloud(
+          message.id,
+          message.content
+        )
+      },
+      onRegenerate: () => regenerateLastReply(resolvedCase.id),
+      onReaction: (id, reaction, current) =>
+        actionHandlersRef.current.handleReaction(id, reaction, current),
+      onOpenDraft: (title, content) =>
+        actionHandlersRef.current.handleOpenDraft(title, content),
+      onFollowUp: (text) => {
+        void actionHandlersRef.current.sendText(text)
+      },
+    }),
+    [regenerateLastReply, resolvedCase.id]
+  )
+
   function downloadCanvasDraft() {
     if (!draftCanvas) return
     const blob = new Blob([draftCanvas.content], {
@@ -293,16 +366,19 @@ export function ChatPage() {
     }
   }
 
-  const followUpSuggestions =
-    languageMode === 'Tamil'
-      ? [
-          'என்னென்ன ஆவணங்களைத் தயாராக வைத்திருக்க வேண்டும்?',
-          'இதற்கான சட்ட அறிவிப்பு வரைவு தயாரிக்கவும்',
-        ]
-      : [
-          'What documents should I keep ready?',
-          'Draft a formal notice for this',
-        ]
+  const followUpSuggestions = useMemo(
+    () =>
+      languageMode === 'Tamil'
+        ? [
+            'என்னென்ன ஆவணங்களைத் தயாராக வைத்திருக்க வேண்டும்?',
+            'இதற்கான சட்ட அறிவிப்பு வரைவு தயாரிக்கவும்',
+          ]
+        : [
+            'What documents should I keep ready?',
+            'Draft a formal notice for this',
+          ],
+    [languageMode]
+  )
 
   const contextPanel = (
     <>
@@ -779,6 +855,8 @@ export function ChatPage() {
           </div>
         </>
       )}
+
+      {showCitations && <CitationsPanel messages={resolvedCase.messages} />}
     </>
   )
 
@@ -811,7 +889,13 @@ export function ChatPage() {
         onScroll={(e) => {
           const el = e.currentTarget
           const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
-          setScrolledUp(distanceFromBottom > 160)
+          const next = distanceFromBottom > 160
+          // Auto-scroll fires a scroll event on every frame; only a real change
+          // in the user's position should schedule a React render.
+          if (next !== scrolledUpRef.current) {
+            scrolledUpRef.current = next
+            setScrolledUp(next)
+          }
         }}
         style={{
           flex: 1,
@@ -869,324 +953,31 @@ export function ChatPage() {
             const isLast = idx === resolvedCase.messages.length - 1
             const isStreamingThis = isLast && m.role === 'assistant' && loading
             const isLatestStandardAssistant = m.id === lastStandardAssistantId
+            const linkedRequest =
+              m.kind === 'lawyer-request' && m.requestId
+                ? lawyerRequests.find((r) => r.id === m.requestId)
+                : undefined
 
-            if (m.role === 'user') {
-              return (
-                <div
-                  key={m.id}
-                  className="msg-enter"
-                  style={{
-                    alignSelf: 'flex-end',
-                    maxWidth: '82%',
-                    background: 'var(--surface-hover)',
-                    border: '1px solid rgba(244, 241, 232, 0.08)',
-                    borderRadius: '18px 18px 4px 18px',
-                    padding: '12px 16px',
-                    fontSize: 14.5,
-                    lineHeight: 1.55,
-                    color: 'var(--ink)',
-                    whiteSpace: 'pre-wrap',
-                  }}
-                >
-                  {m.content}
-                </div>
-              )
+            const rowProps = {
+              message: m,
+              languageMode,
+              t,
+              listening,
+              busy: loading,
+              reduced,
+              copiedMsgId,
+              speakingMsgId,
+              linkedRequest,
+              isLatestStandardAssistant,
+              followUpSuggestions,
+              callbacks: messageCallbacks,
             }
 
-            if (m.kind === 'lawyer-request') {
-              const linkedRequest = lawyerRequests.find((r) => r.id === m.requestId)
-              const routed =
-                linkedRequest?.status === 'ROUTED' &&
-                linkedRequest.assignedAdvocateIds.length > 0
-              return (
-                <div
-                  key={m.id}
-                  className="msg-enter"
-                  style={{
-                    alignSelf: 'flex-start',
-                    width: '100%',
-                    padding: '12px 14px',
-                    borderRadius: 12,
-                    border: '1px solid var(--line-lime)',
-                    background: 'rgba(215, 243, 106, 0.06)',
-                    display: 'flex',
-                    gap: 10,
-                  }}
-                >
-                  {routed ? <Users size={15} color="var(--lime)" /> : <ShieldCheck size={15} color="var(--lime)" />}
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink)' }}>
-                      {routed ? t.chat.lawyerRequestRoutedTitle : t.chat.lawyerRequestReceivedTitle}
-                    </div>
-                    <div style={{ fontSize: 12, lineHeight: 1.55, color: 'var(--muted)', marginTop: 3 }}>
-                      {routed
-                        ? `${linkedRequest!.assignedAdvocateIds.length} lawyer${linkedRequest!.assignedAdvocateIds.length > 1 ? 's' : ''} from our guidance panel has been assigned. Check your case file for next steps.`
-                        : m.content}
-                    </div>
-                    {linkedRequest && (
-                      <div style={{ fontSize: 10.5, color: 'var(--muted-dim)', marginTop: 6, letterSpacing: '0.05em' }}>
-                        REQUEST {linkedRequest.id.replace('req-', '#')} · {linkedRequest.status}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )
+            // Only the live row is allowed to re-render on every token.
+            if (isStreamingThis) {
+              return <StreamingMessageRow key={m.id} {...rowProps} />
             }
-
-            const modelBadge = getWakilModeLabel(m.modelUsed, languageMode)
-
-            return (
-              <div
-                key={m.id}
-                className="msg-enter"
-                style={{
-                  alignSelf: 'flex-start',
-                  width: '100%',
-                  display: 'flex',
-                  gap: 12,
-                  alignItems: 'flex-start',
-                }}
-              >
-                <AiPulseOrb
-                  state={isStreamingThis ? 'thinking' : listening ? 'listening' : 'idle'}
-                  size={28}
-                />
-
-                <div
-                  style={{
-                    flex: 1,
-                    minWidth: 0,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 10,
-                  }}
-                >
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 8,
-                      fontSize: 12,
-                    }}
-                  >
-                    <span style={{ fontWeight: 600, color: 'var(--ink)' }}>
-                      {modelBadge}
-                    </span>
-                    {isStreamingThis && (
-                      <span
-                        data-testid="streaming-indicator"
-                        style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 6,
-                          fontSize: 11,
-                          color: 'var(--lime)',
-                          fontWeight: 500,
-                        }}
-                      >
-                        <span className="streaming-dot" aria-hidden="true" />
-                        <span>{m.content ? t.chat.streamingLabel : t.chat.thinkingLabel}</span>
-                      </span>
-                    )}
-                  </div>
-
-                  {m.modelUsed === 'offline-fallback' && (
-                    <div
-                      role="status"
-                      style={{
-                        alignSelf: 'flex-start',
-                        padding: '5px 10px',
-                        borderRadius: 8,
-                        border: '1px solid rgba(230, 199, 122, 0.32)',
-                        background: 'rgba(230, 199, 122, 0.08)',
-                        color: 'var(--amber)',
-                        fontSize: 11.5,
-                        lineHeight: 1.4,
-                      }}
-                    >
-                      {languageMode === 'Tamil'
-                        ? 'நேரடி சேவை எட்டவில்லை; பொது இந்திய சட்ட வழிகாட்டல் காட்டப்படுகிறது.'
-                        : 'Live AI unreachable; showing general Indian guidance.'}
-                    </div>
-                  )}
-
-                  {m.content ? (
-                    <div style={{ fontSize: 14.5, color: 'var(--ink)' }}>
-                      <MarkdownRenderer text={m.content} onOpenDraft={handleOpenDraft} />
-                      {isStreamingThis && (
-                        <span className="streaming-caret" aria-hidden="true" />
-                      )}
-                    </div>
-                  ) : (
-                    <div className="streaming-skeleton" aria-label={t.chat.thinkingLabel}>
-                      <div className="streaming-shimmer-line" style={{ width: '92%' }} />
-                      <div className="streaming-shimmer-line" style={{ width: '78%' }} />
-                      <div className="streaming-shimmer-line" style={{ width: '54%' }} />
-                    </div>
-                  )}
-
-                  {m.citations && m.citations.length > 0 && (
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                      {m.citations.map((cit) => (
-                        <span
-                          key={cit}
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            padding: '3px 9px',
-                            borderRadius: 999,
-                            background: 'rgba(244, 241, 232, 0.05)',
-                            color: 'var(--muted)',
-                            fontSize: 11,
-                            fontWeight: 500,
-                          }}
-                        >
-                          {cit}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-
-                  {!isStreamingThis && m.content && (
-                    <div className="msg-action-bar">
-                      <ActionTooltip
-                        label={copiedMsgId === m.id ? t.chat.actions.copied : t.chat.actions.copy}
-                      >
-                        <button
-                          type="button"
-                          data-testid="msg-copy-btn"
-                          className={`msg-action-btn pressable ${copiedMsgId === m.id ? 'msg-action-btn--active' : ''}`}
-                          onClick={() => copyMessage(m.id, m.content)}
-                        >
-                          <AnimatePresence mode="wait" initial={false}>
-                            {copiedMsgId === m.id ? (
-                              <motion.span
-                                key="copied"
-                                initial={reduced ? false : { opacity: 0, scale: 0.9 }}
-                                animate={{ opacity: 1, scale: 1 }}
-                                exit={reduced ? undefined : { opacity: 0, scale: 0.9 }}
-                                transition={{ duration: 0.14 }}
-                                style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                              >
-                                <Check size={12} color="var(--lime)" />
-                                <span>{t.chat.actions.copied}</span>
-                              </motion.span>
-                            ) : (
-                              <motion.span
-                                key="copy"
-                                initial={reduced ? false : { opacity: 0, scale: 0.9 }}
-                                animate={{ opacity: 1, scale: 1 }}
-                                exit={reduced ? undefined : { opacity: 0, scale: 0.9 }}
-                                transition={{ duration: 0.14 }}
-                                style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                              >
-                                <Copy size={12} />
-                                <span>{t.chat.actions.copy}</span>
-                              </motion.span>
-                            )}
-                          </AnimatePresence>
-                        </button>
-                      </ActionTooltip>
-
-                      <ActionTooltip
-                        label={
-                          speakingMsgId === m.id
-                            ? t.chat.actions.stopListen
-                            : t.chat.actions.listen
-                        }
-                      >
-                        <button
-                          type="button"
-                          data-testid="msg-listen-btn"
-                          className={`msg-action-btn pressable ${speakingMsgId === m.id ? 'msg-action-btn--active' : ''}`}
-                          onClick={() => toggleReadAloud(m.id, m.content)}
-                        >
-                          {speakingMsgId === m.id ? (
-                            <>
-                              <Square size={11} fill="var(--lime)" />
-                              <span>{t.chat.actions.stopListen}</span>
-                            </>
-                          ) : (
-                            <>
-                              <Volume2 size={12} />
-                              <span>{t.chat.actions.listen}</span>
-                            </>
-                          )}
-                        </button>
-                      </ActionTooltip>
-
-                      {isLatestStandardAssistant && (
-                        <ActionTooltip label={t.chat.actions.regenerate}>
-                          <button
-                            type="button"
-                            data-testid="msg-regen-btn"
-                            className="msg-action-btn pressable"
-                            disabled={loading}
-                            onClick={() => regenerateLastReply(resolvedCase.id)}
-                          >
-                            <RotateCcw size={12} />
-                            <span>{t.chat.actions.regenerate}</span>
-                          </button>
-                        </ActionTooltip>
-                      )}
-
-                      <ActionTooltip label={t.chat.actions.helpful}>
-                        <motion.button
-                          type="button"
-                          data-testid="msg-thumb-up"
-                          aria-label={t.chat.actions.helpful}
-                          aria-pressed={m.reaction === 'up'}
-                          whileTap={reduced ? undefined : { scale: 0.9 }}
-                          className={`msg-action-btn msg-action-btn--icon pressable ${m.reaction === 'up' ? 'msg-action-btn--active' : ''}`}
-                          onClick={() => handleReaction(m.id, 'up', m.reaction)}
-                        >
-                          <ThumbsUp size={12} />
-                        </motion.button>
-                      </ActionTooltip>
-
-                      <ActionTooltip label={t.chat.actions.notHelpful}>
-                        <motion.button
-                          type="button"
-                          data-testid="msg-thumb-down"
-                          aria-label={t.chat.actions.notHelpful}
-                          aria-pressed={m.reaction === 'down'}
-                          whileTap={reduced ? undefined : { scale: 0.9 }}
-                          className={`msg-action-btn msg-action-btn--icon pressable ${m.reaction === 'down' ? 'msg-action-btn--down-active' : ''}`}
-                          onClick={() => handleReaction(m.id, 'down', m.reaction)}
-                        >
-                          <ThumbsDown size={12} />
-                        </motion.button>
-                      </ActionTooltip>
-                    </div>
-                  )}
-
-                  {/* Compact follow-up suggestions */}
-                  {isLatestStandardAssistant && !loading && m.content && (
-                    <div
-                      style={{
-                        display: 'flex',
-                        flexWrap: 'wrap',
-                        gap: 8,
-                        marginTop: 6,
-                      }}
-                    >
-                      {followUpSuggestions.map((sug) => (
-                        <button
-                          key={sug}
-                          type="button"
-                          className="starter-pill pressable"
-                          style={{ padding: '6px 13px', fontSize: 12 }}
-                          onClick={() => sendText(sug)}
-                        >
-                          <CornerDownRight size={11} color="var(--muted-dim)" />
-                          <span>{sug}</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-            )
+            return <MessageRow key={m.id} {...rowProps} />
           })}
 
           <div ref={threadEndRef} />
@@ -1214,6 +1005,17 @@ export function ChatPage() {
             )}
           </AnimatePresence>
         </div>
+
+        {showComposerSuggestions && (
+          <ComposerSuggestions
+            languageMode={languageMode}
+            extraPrompts={followUpSuggestions}
+            onPick={(text) => {
+              setInput((prev) => (prev ? `${prev} ${text}` : text))
+              textareaRef.current?.focus()
+            }}
+          />
+        )}
 
         <form
           onSubmit={(e) => {
@@ -1392,6 +1194,17 @@ export function ChatPage() {
                 <AudioLines size={14} color="var(--lime)" />
                 <span>{t.ask.voiceBtn}</span>
               </button>
+
+              {showVoiceWaveform && (
+                <VoiceInput
+                  active={listening}
+                  disabled={transcribing}
+                  onToggle={() => {
+                    stopMessagePlayback()
+                    void toggleVoice()
+                  }}
+                />
+              )}
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -1474,17 +1287,21 @@ export function ChatPage() {
         </div>
       </div>
 
-      <VoiceAgentModal
-        open={voiceAgentOpen}
-        title={resolvedCase.title}
-        languageMode={languageMode}
-        onCycleLanguage={toggleLanguage}
-        recentMessages={resolvedCase.messages}
-        onSendVoiceTurn={(transcript) =>
-          sendUserMessage(resolvedCase.id, transcript, undefined, { voiceMode: true })
-        }
-        onClose={() => setVoiceAgentOpen(false)}
-      />
+      {voiceAgentOpen && (
+        <Suspense fallback={null}>
+          <VoiceAgentModal
+            open
+            title={resolvedCase.title}
+            languageMode={languageMode}
+            onCycleLanguage={toggleLanguage}
+            recentMessages={resolvedCase.messages}
+            onSendVoiceTurn={(transcript) =>
+              sendUserMessage(resolvedCase.id, transcript, undefined, { voiceMode: true })
+            }
+            onClose={() => setVoiceAgentOpen(false)}
+          />
+        </Suspense>
+      )}
     </AppShell>
   )
 }

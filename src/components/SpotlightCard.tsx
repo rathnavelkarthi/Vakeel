@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useEffect, useRef } from 'react'
 import {
   motion,
   useMotionTemplate,
@@ -16,6 +16,13 @@ interface SpotlightCardProps {
   delay?: number
 }
 
+/**
+ * Cursor-tracking sheen with zero React re-renders.
+ * The bounding rect is measured once, kept in a ref, and re-measured only
+ * from ResizeObserver / scroll / resize / settle callbacks — never from a
+ * pointer handler. The pointer position is committed to the motion values at
+ * most once per animation frame.
+ */
 export function SpotlightCard({
   children,
   className = 'surface-card',
@@ -25,25 +32,106 @@ export function SpotlightCard({
   delay = 0,
 }: SpotlightCardProps) {
   const reduced = useReducedMotion()
+  const ref = useRef<HTMLDivElement>(null)
   const mouseX = useMotionValue(-999)
   const mouseY = useMotionValue(-999)
 
+  const rectRef = useRef<{ left: number; top: number } | null>(null)
+  const pendingRef = useRef<{ x: number; y: number } | null>(null)
+  const frameRef = useRef<number | null>(null)
+  const measureFrameRef = useRef<number | null>(null)
+  const invalidateRef = useRef<() => void>(() => {})
+
   const spotlightBg = useMotionTemplate`radial-gradient(280px circle at ${mouseX}px ${mouseY}px, rgba(215, 243, 106, 0.085), transparent 72%)`
+
+  useEffect(() => {
+    if (reduced) return
+    const el = ref.current
+    if (!el) return
+
+    const measure = () => {
+      measureFrameRef.current = null
+      const box = el.getBoundingClientRect()
+      rectRef.current = { left: box.left, top: box.top }
+    }
+
+    const invalidate = () => {
+      rectRef.current = null
+      if (measureFrameRef.current === null) {
+        measureFrameRef.current = window.requestAnimationFrame(measure)
+      }
+    }
+    invalidateRef.current = invalidate
+
+    const isFixed = () => getComputedStyle(el).position === 'fixed'
+    let fixed = isFixed()
+
+    const observer = new ResizeObserver(invalidate)
+    observer.observe(el)
+
+    const onScroll = () => {
+      if (!fixed) invalidate()
+    }
+    const onResize = () => {
+      fixed = isFixed()
+      invalidate()
+    }
+
+    window.addEventListener('scroll', onScroll, { passive: true, capture: true })
+    window.addEventListener('resize', onResize)
+
+    measure()
+
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('scroll', onScroll, { capture: true })
+      window.removeEventListener('resize', onResize)
+      invalidateRef.current = () => {}
+      rectRef.current = null
+      pendingRef.current = null
+      if (measureFrameRef.current !== null) {
+        window.cancelAnimationFrame(measureFrameRef.current)
+        measureFrameRef.current = null
+      }
+      if (frameRef.current !== null) {
+        window.cancelAnimationFrame(frameRef.current)
+        frameRef.current = null
+      }
+    }
+  }, [reduced])
 
   function handleMouseMove(e: React.MouseEvent<HTMLDivElement>) {
     if (reduced) return
-    const rect = e.currentTarget.getBoundingClientRect()
-    mouseX.set(e.clientX - rect.left)
-    mouseY.set(e.clientY - rect.top)
+    const rect = rectRef.current
+    if (!rect) return
+
+    pendingRef.current = { x: e.clientX - rect.left, y: e.clientY - rect.top }
+
+    if (frameRef.current === null) {
+      frameRef.current = window.requestAnimationFrame(() => {
+        frameRef.current = null
+        const next = pendingRef.current
+        if (!next) return
+        pendingRef.current = null
+        mouseX.set(next.x)
+        mouseY.set(next.y)
+      })
+    }
   }
 
   function handleMouseLeave() {
+    pendingRef.current = null
+    if (frameRef.current !== null) {
+      window.cancelAnimationFrame(frameRef.current)
+      frameRef.current = null
+    }
     mouseX.set(-999)
     mouseY.set(-999)
   }
 
   return (
     <motion.div
+      ref={ref}
       className={`${className} spotlight-card ${
         interactive ? 'spotlight-card-interactive' : ''
       }`}
@@ -65,6 +153,7 @@ export function SpotlightCard({
             }
           : undefined
       }
+      onAnimationComplete={() => invalidateRef.current()}
       onMouseMove={handleMouseMove}
       onMouseLeave={handleMouseLeave}
       onClick={onClick}

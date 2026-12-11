@@ -1,7 +1,7 @@
 import { Menu as BaseMenu } from '@base-ui/react/menu'
 import { Check, ChevronDown, Sparkles } from 'lucide-react'
 import { toast } from 'sonner'
-import { useAuth } from '../../lib/auth'
+import { useAuthIdentity } from '../../lib/auth'
 import { WAKIL_MODES, WakilModeId } from '../../lib/chatApi'
 import { getTranslations } from '../../lib/i18n'
 
@@ -14,7 +14,7 @@ export function WakilModeMenu({
   side = 'bottom',
   align = 'start',
 }: WakilModeMenuProps) {
-  const { selectedModel, setSelectedModel, languageMode } = useAuth()
+  const { selectedModel, setSelectedModel, languageMode } = useAuthIdentity()
   const t = getTranslations(languageMode)
   const activeMode =
     WAKIL_MODES.find((m) => m.id === selectedModel) || WAKIL_MODES[0]

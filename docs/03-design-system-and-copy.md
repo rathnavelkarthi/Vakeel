@@ -1,3 +1,5 @@
+> **Stale-doc note — 2026-12-11.** Section 1 documents the design tokens as `src/styles/global.css`; that file has been deleted, and the tokens now live in `src/styles/tokens.css` with `base.css` and `primitives.css` alongside it, imported in a fixed order from `src/main.tsx`. Several values below have also moved — `--bg`, `--muted` and `--text-display` among them — so read `src/styles/tokens.css` as the source of truth and `docs/05-architecture-map.md` §8 for the current stylesheet layout.
+
 # Vakeelapp — Design System, Motion Spec & Revised Website Copy
 
 ---

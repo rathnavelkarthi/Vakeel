@@ -14,6 +14,7 @@ release/
 
 # app and tooling state
 .freebuff/
+.tmp-budget/
 supabase/.temp/
 .vscode/
 .idea/
@@ -33,3 +34,4 @@ site.zip
 Thumbs.db
 
 .vercel
+/freebuff-sites-build/

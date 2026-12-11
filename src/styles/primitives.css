@@ -1,131 +1,3 @@
-:root {
-  /* Dark Chambers / Workspace Surfaces (distinct tonal separation without wireframe clutter) */
-  --bg: #131311;
-  --bg-elevated: #0a0a09;
-  --bg-section-alt: #141411;
-  --surface: #141411;
-  --surface-card: #1c1c18;
-  --surface-hover: #24241f;
-  --surface-chip: #1e1e1a;
-
-  /* Daylight Editorial Paper Surfaces (Landing Alternating Bands) */
-  --paper: #f4f1e8;
-  --paper-stone: #eae5d7;
-  --paper-card: #fbf9f3;
-  --paper-ink: #11110e;
-  --paper-muted: #555249; /* >= 6.4:1 contrast on #f4f1e8, >= 5.7:1 on #eae5d7 */
-  --paper-line: rgba(17, 17, 14, 0.14);
-
-  /* Ink & Accents */
-  --ink: #f4f1e8;
-  --ink-strong: #ffffff;
-  --muted: #c8c5bb;     /* >= 9.4:1 on #131311 */
-  --muted-dim: #aca89e; /* >= 6.6:1 on #131311 */
-  --lime: #d7f36a;
-  --lime-hover: #e2f78a;
-  --lime-ink: #0a0a08;  /* >= 15.8:1 on #d7f36a */
-  --lime-a08: rgba(215, 243, 106, 0.08);
-  --lime-a12: rgba(215, 243, 106, 0.12);
-  --lime-a18: rgba(215, 243, 106, 0.18);
-  --lime-a28: rgba(215, 243, 106, 0.28);
-  --lime-a45: rgba(215, 243, 106, 0.45);
-
-  /* Semantic Status */
-  --success: #86efac;
-  --amber: #e6c77a;
-  --coral: #e6a7a7;
-  --info: #93c5fd;
-
-  /* Hairline Borders */
-  --line: rgba(244, 241, 232, 0.13);
-  --line-strong: rgba(244, 241, 232, 0.22);
-  --line-subtle: rgba(244, 241, 232, 0.08);
-  --line-lime: rgba(215, 243, 106, 0.32);
-
-  /* Typography */
-  --font-serif: 'Instrument Serif', Georgia, serif;
-  --font-sans: 'Plus Jakarta Sans', 'Inter', system-ui, 'Segoe UI', sans-serif;
-  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
-
-  /* Type Scale */
-  --text-display: clamp(46px, 6vw, 76px);
-  --text-h2: clamp(32px, 4.2vw, 52px);
-  --text-h3: clamp(22px, 2.5vw, 30px);
-  --text-lead: clamp(16px, 1.3vw, 18px);
-  --text-body: 15px;
-  --text-sm: 13.5px;
-  --text-xs: 12px;
-  --text-mono: 11px;
-
-  /* Spacing & Layout */
-  --container-max: 1180px;
-  --section-pad-y: clamp(64px, 8vw, 112px);
-  --section-pad-x: clamp(16px, 4vw, 48px);
-
-  /* Radii */
-  --radius-xs: 8px;
-  --radius-sm: 12px;
-  --radius-card: 16px;
-  --radius-lg: 22px;
-  --radius-xl: 28px;
-  --radius-pill: 999px;
-
-  /* Motion */
-  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
-  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
-  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
-  --dur-fast: 150ms;
-  --dur-base: 220ms;
-  --dur-slow: 360ms;
-}
-
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
-}
-
-html {
-  scroll-behavior: smooth;
-  background-color: var(--bg);
-  color: var(--ink);
-  font-family: var(--font-sans);
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-}
-
-body {
-  margin: 0;
-  min-height: 100dvh;
-  background-color: var(--bg);
-  color: var(--ink);
-  overflow-x: hidden;
-  overflow-x: clip;
-}
-
-a {
-  color: inherit;
-  text-decoration: none;
-}
-
-button,
-input,
-textarea,
-select {
-  font-family: inherit;
-}
-
-/* Accessible keyboard focus indicator (WCAG 2.1 AA) */
-button:focus-visible,
-a:focus-visible,
-input:focus-visible,
-textarea:focus-visible,
-select:focus-visible,
-[tabindex]:focus-visible {
-  outline: 2px solid var(--lime);
-  outline-offset: 2px;
-}
-
 /* Skip link for screen readers / keyboard users */
 .skip-link {
   position: fixed;
@@ -152,11 +24,6 @@ select:focus-visible,
 
 .pressable:active:not(:disabled) {
   transform: scale(0.97);
-}
-
-::selection {
-  background: rgba(215, 243, 106, 0.28);
-  color: var(--ink);
 }
 
 /* Film grain overlay matching Framer Landing grain */
@@ -200,22 +67,6 @@ select:focus-visible,
     opacity: 1;
     transform: translate(-50%, 0) scale(1);
   }
-}
-
-/* Custom thin dark scrollbars */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-::-webkit-scrollbar-thumb {
-  background: rgba(244, 241, 232, 0.14);
-  border-radius: 999px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(215, 243, 106, 0.3);
 }
 
 @keyframes ticker-scroll {

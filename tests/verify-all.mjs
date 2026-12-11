@@ -3,7 +3,12 @@ import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { runStaticHygieneChecks } from './static-hygiene.test.mjs'
 import { runLegalScopeAndI18nTests } from './legal-scope.test.mjs'
+import {
+  runScopeGuardAdversarialRegressions,
+  runBrowserChallengerRegressions
+} from './challenger-regressions.test.mjs'
 import { runBrowserE2E } from './browser-e2e.test.mjs'
+import { runBundleBudgetGate } from './bundle-budget.test.mjs'
 import { runApkVerification } from './apk-verify.test.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -28,8 +33,13 @@ async function main() {
   const scopeGroups = runLegalScopeAndI18nTests()
   console.log(`PASS (${scopeGroups.length} groups)`)
 
+  console.log('=== 3. Challenger Regressions (MediaStream leaks, native-STT retry, regenerate duplication) ===')
+  runScopeGuardAdversarialRegressions()
+  await runBrowserChallengerRegressions()
+  console.log('PASS')
+
   if (withBuild) {
-    console.log('=== 3. Typecheck & Production Build ===')
+    console.log('=== 4. Typecheck & Production Build ===')
     execFileSync(
       process.platform === 'win32' ? 'npx.cmd' : 'npx',
       ['tsc', '--noEmit'],
@@ -42,14 +52,17 @@ async function main() {
     )
   }
 
-  console.log('=== 4. Playwright E2E (vite preview --port 4173) ===')
+  console.log('=== 5. Bundle Size & Frame-Time Budget (vite preview --port 4176) ===')
+  await runBundleBudgetGate()
+
+  console.log('=== 6. Playwright E2E (vite preview --port 4173) ===')
   await runBrowserE2E({ staticDist: false })
 
-  console.log('=== 5. Playwright Smoke (static dist/ without /api/* proxies) ===')
+  console.log('=== 7. Playwright Smoke (static dist/ without /api/* proxies) ===')
   await runBrowserE2E({ staticDist: true })
 
   if (withApk) {
-    console.log('=== 6. Android APK Verification ===')
+    console.log('=== 8. Android APK Verification ===')
     const info = runApkVerification()
     console.log(
       `PASS: ${info.testerApk} (${info.sizeMb} MB, ${info.packageName}, adb=${info.adbStatus})`

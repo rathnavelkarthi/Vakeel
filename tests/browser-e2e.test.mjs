@@ -739,6 +739,108 @@ async function runStaticDistSmoke(browser, baseUrl) {
   await context.close()
 }
 
+async function runReducedMotionSuite(browser, baseUrl) {
+  // A dedicated context with the OS-level media feature forced on: this
+  // exercises both the CSS `@media (prefers-reduced-motion: reduce)` blocks and
+  // framer-motion's `useReducedMotion()` (which reads the same media query).
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 800 },
+    reducedMotion: 'reduce',
+  })
+  await context.addInitScript(createVoiceAndAudioInitScript())
+  const page = await context.newPage()
+  const pageErrors = []
+  const consoleErrors = []
+  page.on('pageerror', (err) => pageErrors.push(String(err)))
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text())
+  })
+
+  // --- Landing: content renders, and motion-sensitive styles are disabled ---
+  await page.goto(`${baseUrl}/`, { waitUntil: 'networkidle' })
+  const landingText = await page.evaluate(() => document.body.innerText || '')
+  assert.ok(landingText.trim().length > 40, 'Reduced-motion landing rendered empty content')
+
+  const landingMotion = await page.evaluate(() => {
+    const circle = document.querySelector('.btn-island-circle')
+    return {
+      prefersReduce: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+      scrollBehavior: getComputedStyle(document.documentElement).scrollBehavior,
+      circleTransition: circle ? getComputedStyle(circle).transitionDuration : null,
+    }
+  })
+  assert.equal(
+    landingMotion.prefersReduce,
+    true,
+    'Context must actually prefer reduced motion'
+  )
+  // base.css sets `scroll-behavior: smooth`; primitives.css forces `auto` only
+  // under reduced motion, so this is not a value that is reduced-motion-neutral.
+  assert.equal(
+    landingMotion.scrollBehavior,
+    'auto',
+    'html scroll-behavior must be auto under reduced motion'
+  )
+  // landing.css disables the .btn-island-circle transform transition (normally
+  // `transform 220ms`) only under reduced motion.
+  assert.equal(
+    landingMotion.circleTransition,
+    '0s',
+    '.btn-island-circle transition must be disabled under reduced motion'
+  )
+
+  // --- /app: JS cross-fade and CSS workspace wash both respect reduced motion ---
+  await page.goto(`${baseUrl}/app`, { waitUntil: 'networkidle' })
+  const appText = await page.evaluate(() => document.body.innerText || '')
+  assert.ok(appText.trim().length > 40, 'Reduced-motion /app rendered empty content')
+  await page.locator('[data-testid="chat-page-bg"]').waitFor({ state: 'attached' })
+
+  const appMotion = await page.evaluate(() => {
+    const wash = document.querySelector('[data-testid="chat-page-bg"]')
+    const crossFadeLayer = wash ? wash.querySelector('div') : null
+    return {
+      prefersReduce: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+      scrollBehavior: getComputedStyle(document.documentElement).scrollBehavior,
+      washTransition: wash ? getComputedStyle(wash).transitionDuration : null,
+      crossFadeInline: crossFadeLayer ? crossFadeLayer.style.transition : null,
+    }
+  })
+  assert.equal(
+    appMotion.prefersReduce,
+    true,
+    'Context must actually prefer reduced motion on /app'
+  )
+  assert.equal(
+    appMotion.scrollBehavior,
+    'auto',
+    'html scroll-behavior must be auto under reduced motion on /app'
+  )
+  // app.css switches the workspace wash from a 280ms opacity/filter transition
+  // to `transition: none !important` only under reduced motion.
+  assert.equal(
+    appMotion.washTransition,
+    '0s',
+    'Workspace backdrop transition must be disabled under reduced motion'
+  )
+  // AmbientBackdrop sets its inline cross-fade to 'none' via useReducedMotion(),
+  // so this proves the JS side honours the media query too, not just the CSS.
+  assert.equal(
+    appMotion.crossFadeInline,
+    'none',
+    'AmbientBackdrop cross-fade must be none under reduced motion (useReducedMotion)'
+  )
+
+  assert.equal(pageErrors.length, 0, `Reduced-motion page errors: ${pageErrors.join(' | ')}`)
+  assert.equal(
+    consoleErrors.length,
+    0,
+    `Reduced-motion console errors: ${consoleErrors.join(' | ')}`
+  )
+
+  console.log('  [R7-reduced-motion] PASS: Landing + /app render with 0 errors; CSS + useReducedMotion motion disabled')
+  await context.close()
+}
+
 export async function runBrowserE2E({ staticDist = false } = {}) {
   const pw = await loadPlaywright()
   const browser = await pw.chromium.launch({ headless: true })
@@ -752,6 +854,7 @@ export async function runBrowserE2E({ staticDist = false } = {}) {
       server = await startVitePreview(4173)
       console.log(`[browser-e2e:preview] Running against ${server.url}`)
       await runPreviewSuite(browser, server.url)
+      await runReducedMotionSuite(browser, server.url)
     }
   } finally {
     await browser.close()

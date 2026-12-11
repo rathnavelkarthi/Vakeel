@@ -22,7 +22,7 @@ import { readAttachedFiles, useVoiceDictation } from '../lib/chatHelpers'
 import { getTranslations } from '../lib/i18n'
 import { AppShell } from '../components/AppShell'
 import { AiPulseOrb } from '../components/AiPulseOrb'
-import { VoiceAgentModal } from '../components/VoiceAgentModal'
+import { VoiceAgentModal } from '../features/voice/VoiceAgentModal'
 import { WakilModeMenu } from '../components/open-source/WakilModeMenu'
 
 const STARTER_ICONS = [FileText, Car, Wallet, ShoppingBag] as const

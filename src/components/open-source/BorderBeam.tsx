@@ -1,4 +1,5 @@
 import { motion, useReducedMotion } from 'framer-motion'
+import { useVisibilityGate } from '../../features/landing/useVisibilityGate'
 
 interface BorderBeamProps {
   colorFrom?: string
@@ -10,6 +11,8 @@ interface BorderBeamProps {
 /**
  * Adapted from Magic UI BorderBeam (magicui.design).
  * GPU transform-only rotating conic light masked to a 1.5px hairline perimeter.
+ * The rotation only runs while the beam is on screen and the tab is visible,
+ * and never under reduced motion.
  */
 export function BorderBeam({
   colorFrom = 'var(--lime)',
@@ -18,11 +21,13 @@ export function BorderBeam({
   borderRadius = 18,
 }: BorderBeamProps) {
   const reduced = useReducedMotion()
+  const { ref, active } = useVisibilityGate<HTMLDivElement>(!reduced)
 
   if (reduced) return null
 
   return (
     <div
+      ref={ref}
       aria-hidden="true"
       style={{
         pointerEvents: 'none',
@@ -39,12 +44,10 @@ export function BorderBeam({
       }}
     >
       <motion.div
-        animate={{ rotate: 360 }}
-        transition={{
-          duration,
-          repeat: Infinity,
-          ease: 'linear',
-        }}
+        animate={active ? { rotate: 360 } : undefined}
+        transition={
+          active ? { duration, repeat: Infinity, ease: 'linear' } : undefined
+        }
         style={{
           position: 'absolute',
           inset: '-120%',

@@ -1,16 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Dialog as BaseDialog } from '@base-ui/react/dialog'
 import { ArrowUp, Mic, Radio, Square, Volume2, VolumeX, X } from 'lucide-react'
-import { ChatMessage } from '../data/mockData'
+import { ChatMessage } from '../../data/mockData'
 import {
   ASTRA_VOICES,
   defaultVoiceForLanguage,
   prepareTranscriptForSpeech,
   speakWithCartesia,
   transcribeWithCartesia,
-} from '../lib/cartesiaApi'
-import { describeMicError } from '../lib/chatHelpers'
-import { getSpeechLangCode, getTranslations, LanguageMode } from '../lib/i18n'
+} from '../../lib/cartesiaApi'
+import { describeMicError } from '../../lib/chatHelpers'
+import { getSpeechLangCode, getTranslations, LanguageMode } from '../../lib/i18n'
 
 type VoicePhase = 'idle' | 'listening' | 'thinking' | 'speaking'
 

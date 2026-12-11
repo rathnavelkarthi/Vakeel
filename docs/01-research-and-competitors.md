@@ -1,3 +1,5 @@
+> **Stale-doc note — 2026-12-11.** The competitor research and the Mobbin screen board below are still the reference of record, but the "How Vakeelapp adapts it" lines are out of date: they name the assistant "Astra" and describe a three-locale mode set, while the shipped assistant is Wakil and the product ships English and Tamil only (`src/lib/i18n.ts:1`). `docs/07-ui-overhaul.md` §1.4 supersedes those adaptation notes and records the same drift against the `cook/stills/r09/` baseline; `docs/05-architecture-map.md` is the current map of the code itself.
+
 # Vakeelapp — Deep UX & Competitive Research Report
 
 **Scope:** Primary interface research on Mobbin (30 visually inspected screens and user flows across AI assistants, legal software, expert marketplaces, and SaaS websites), paired with verified public research on 8 Indian legal-tech platforms and Bar Council of India Rule 36 constraints.

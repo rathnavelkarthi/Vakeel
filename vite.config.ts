@@ -48,6 +48,11 @@ export default defineConfig(({ mode }) => {
             if (/[\\/]node_modules[\\/]react-router(?:-dom)?[\\/]/.test(id)) {
               return 'vendor-router'
             }
+            // Stable name so the budget gate can apply R5's dedicated 180 KB
+            // cap to the opt-in hero's 3D chunk instead of the 80 KB route cap.
+            if (/[\\/]node_modules[\\/]three[\\/]/.test(id)) {
+              return 'vendor-three'
+            }
           },
         },
       },

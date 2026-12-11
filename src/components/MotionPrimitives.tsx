@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import { motion, useReducedMotion } from 'framer-motion'
 
 const PROMPT_SAMPLES = [
@@ -8,50 +8,69 @@ const PROMPT_SAMPLES = [
   'I received a Section 138 notice — what should I check?…',
 ]
 
+const CHARS_PER_TICK = 2
+const TICK_MS = 34
+const HOLD_MS = 2600
+
 /**
  * Isolated perpetual typewriter placeholder cue (memoized so parent never re-renders).
+ * The reveal is driven by a single requestAnimationFrame loop writing straight
+ * into a DOM node — no React state, so no re-render per character.
  */
 export const LivePromptHint = memo(function LivePromptHint() {
   const reduced = useReducedMotion()
-  const [sampleIdx, setSampleIdx] = useState(0)
-  const [charCount, setCharCount] = useState(PROMPT_SAMPLES[0].length)
+  const textRef = useRef<HTMLSpanElement>(null)
 
   useEffect(() => {
     if (reduced) return
-    let mounted = true
-    let charTimer: number | undefined
-    let switchTimer: number | undefined
+    const el = textRef.current
+    if (!el) return
 
-    setCharCount(0)
-    const target = PROMPT_SAMPLES[sampleIdx]
-    let current = 0
+    let frame = 0
+    let sampleIdx = 0
+    let shown = 0
+    let typing = true
+    let lastStep = 0
+    let holdUntil = 0
 
-    charTimer = window.setInterval(() => {
-      if (!mounted) return
-      current += 2
-      if (current >= target.length) {
-        setCharCount(target.length)
-        if (charTimer) window.clearInterval(charTimer)
-        switchTimer = window.setTimeout(() => {
-          if (mounted) {
-            setSampleIdx((i) => (i + 1) % PROMPT_SAMPLES.length)
-          }
-        }, 2600)
-      } else {
-        setCharCount(current)
+    const write = (value: string) => {
+      if (el.textContent !== value) el.textContent = value
+    }
+
+    const tick = (now: number) => {
+      frame = window.requestAnimationFrame(tick)
+      if (document.hidden) return
+
+      const target = PROMPT_SAMPLES[sampleIdx]
+
+      if (typing) {
+        if (now - lastStep < TICK_MS) return
+        lastStep = now
+        shown = Math.min(shown + CHARS_PER_TICK, target.length)
+        write(target.slice(0, shown))
+        if (shown >= target.length) {
+          typing = false
+          holdUntil = now + HOLD_MS
+        }
+        return
       }
-    }, 34)
+
+      if (now < holdUntil) return
+      sampleIdx = (sampleIdx + 1) % PROMPT_SAMPLES.length
+      shown = 0
+      typing = true
+      lastStep = now
+      write('')
+    }
+
+    write('')
+    lastStep = window.performance.now()
+    frame = window.requestAnimationFrame(tick)
 
     return () => {
-      mounted = false
-      if (charTimer) window.clearInterval(charTimer)
-      if (switchTimer) window.clearTimeout(switchTimer)
+      window.cancelAnimationFrame(frame)
     }
-  }, [sampleIdx, reduced])
-
-  const shown = reduced
-    ? PROMPT_SAMPLES[0]
-    : PROMPT_SAMPLES[sampleIdx].slice(0, charCount)
+  }, [reduced])
 
   return (
     <span
@@ -64,13 +83,14 @@ export const LivePromptHint = memo(function LivePromptHint() {
         pointerEvents: 'none',
       }}
     >
-      Try: “{shown}”
+      Try: “<span ref={textRef}>{PROMPT_SAMPLES[0]}</span>”
     </span>
   )
 })
 
 /**
  * Isolated subtle breathing indicator for live workspace readiness.
+ * The breathing only runs while the dot is on screen and the tab is visible.
  */
 export const LiveStatusDot = memo(function LiveStatusDot({
   label,
@@ -78,6 +98,40 @@ export const LiveStatusDot = memo(function LiveStatusDot({
   label: string
 }) {
   const reduced = useReducedMotion()
+  const dotRef = useRef<HTMLSpanElement>(null)
+  const [running, setRunning] = useState(false)
+
+  useEffect(() => {
+    if (reduced) return
+    const el = dotRef.current
+    if (!el) return
+
+    let inView = false
+    let tabVisible = !document.hidden
+    const sync = () => setRunning(inView && tabVisible)
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) inView = entry.isIntersecting
+        sync()
+      },
+      { threshold: 0 }
+    )
+    observer.observe(el)
+
+    const onVisibility = () => {
+      tabVisible = !document.hidden
+      sync()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+
+    return () => {
+      observer.disconnect()
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [reduced])
+
+  const active = !reduced && running
 
   return (
     <span
@@ -93,16 +147,17 @@ export const LiveStatusDot = memo(function LiveStatusDot({
       }}
     >
       <motion.span
+        ref={dotRef}
         aria-hidden="true"
         animate={
-          reduced
-            ? undefined
-            : { opacity: [0.45, 1, 0.45], scale: [0.92, 1.06, 0.92] }
+          active
+            ? { opacity: [0.45, 1, 0.45], scale: [0.92, 1.06, 0.92] }
+            : undefined
         }
         transition={
-          reduced
-            ? undefined
-            : { duration: 2.4, repeat: Infinity, ease: 'easeInOut' }
+          active
+            ? { duration: 2.4, repeat: Infinity, ease: 'easeInOut' }
+            : undefined
         }
         style={{
           width: 6,

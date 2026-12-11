@@ -17,27 +17,40 @@ export interface WakilModeOption {
   upstreamModel: string
 }
 
+const env = (
+  import.meta as ImportMeta & { env?: Record<string, string | undefined> }
+).env || {}
+
+/**
+ * Env-first read that keeps the current non-secret default when the variable
+ * is unset, so an existing deploy keeps working without any change.
+ */
+function envValue(key: string, fallback: string): string {
+  const raw = env[key]
+  return (typeof raw === 'string' ? raw.trim() : '') || fallback
+}
+
 export const WAKIL_MODES: WakilModeOption[] = [
   {
     id: 'wakil-pro',
     label: 'Wakil Pro mode',
     badge: 'Pro',
     description: 'Detailed case briefs, notices and document drafting',
-    upstreamModel: 'claude-haiku-4-5',
+    upstreamModel: envValue('VITE_LLM_MODEL_WAKIL_PRO', 'claude-haiku-4-5'),
   },
   {
     id: 'wakil-normal',
     label: 'Wakil normal',
     badge: 'Normal',
     description: 'Balanced Indian law guidance with statutory references',
-    upstreamModel: 'gpt-6.2-astra',
+    upstreamModel: envValue('VITE_LLM_MODEL_WAKIL_NORMAL', 'gpt-6.2-astra'),
   },
   {
     id: 'wakil',
     label: 'Wakil',
     badge: 'Quick',
     description: 'Short, quick answers for everyday questions',
-    upstreamModel: 'gpt-6.2-sol',
+    upstreamModel: envValue('VITE_LLM_MODEL_WAKIL', 'gpt-6.2-sol'),
   },
 ]
 
@@ -164,7 +177,10 @@ const ENV_LLM_URL = (
   import.meta as unknown as { env?: Record<string, string | undefined> }
 )?.env?.VITE_LLM_API_URL?.trim()
 const PROXY_CHAT_URL = ENV_LLM_URL || '/api/llm/chat/completions'
-const FALLBACK_RAILWAY_URL = 'https://chat-api-production-26ea6dc4.up.railway.app/api/chat'
+const FALLBACK_RAILWAY_URL = envValue(
+  'VITE_LLM_FALLBACK_URL',
+  'https://chat-api-production-26ea6dc4.up.railway.app/api/chat'
+)
 
 function buildSystemPrompt(
   language: LanguageMode,

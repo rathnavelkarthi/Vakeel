@@ -1,7 +1,7 @@
 import React, { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { motion, useReducedMotion } from 'framer-motion'
-import { useAuth } from '../lib/auth'
+import { useAuthIdentity } from '../lib/auth'
 import { BrandMark } from '../components/BrandMark'
 import { AmbientBackdrop } from '../components/AmbientBackdrop'
 
@@ -182,7 +182,7 @@ function Next({
 
 export function OnboardingPage() {
   const navigate = useNavigate()
-  const { updateProfile } = useAuth()
+  const { updateProfile } = useAuthIdentity()
   const reduced = useReducedMotion()
 
   const [step, setStep] = useState<Step>(0)

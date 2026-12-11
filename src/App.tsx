@@ -1,7 +1,7 @@
 import { Component, Suspense, lazy, type ErrorInfo, type ReactNode } from 'react'
 import { BrowserRouter, Link, Navigate, Route, Routes } from 'react-router-dom'
 import { Toaster } from 'sonner'
-import { AuthProvider, useAuth } from './lib/auth'
+import { AuthProvider, useAuthIdentity } from './lib/auth'
 import { CommandPalette } from './components/CommandPalette'
 import { LandingPage } from './pages/LandingPage'
 
@@ -181,7 +181,7 @@ class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryStat
 }
 
 function AdminRoute() {
-  const { isAdmin } = useAuth()
+  const { isAdmin } = useAuthIdentity()
   if (!isAdmin) return <Navigate to="/login?next=/admin" replace />
   return <AdminPage />
 }

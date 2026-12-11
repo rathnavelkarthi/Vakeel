@@ -44,6 +44,102 @@ export interface LawyerApplicationInput {
 
 const STORE_KEY = 'vakeel_lawyer_applications_v1'
 
+/**
+ * Capability token for the applicant read-own path. It is deliberately kept out
+ * of the application record so the local copy keeps exactly the shape it has
+ * always had.
+ */
+const TOKEN_KEY = 'vakeel_lawyer_application_token_v1'
+
+/** Request header the row-level policy matches on. */
+const TOKEN_HEADER = 'x-application-token'
+
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/** Token used by the most recent pushApplication() call on this page load. */
+let activeToken = ''
+
+/** True for a database row id (and for a well-formed capability token). */
+export function isCloudApplicationId(id: string): boolean {
+  return UUID_PATTERN.test(id)
+}
+
+/** Structural view of the Web Crypto surface we need, without assuming a lib version. */
+interface RandomSource {
+  randomUUID?: () => string
+  getRandomValues?: (array: Uint8Array) => Uint8Array
+}
+
+function getRandomSource(): RandomSource | undefined {
+  try {
+    return (globalThis as unknown as { crypto?: RandomSource }).crypto
+  } catch {
+    return undefined
+  }
+}
+
+function formatUuidV4(bytes: Uint8Array): string {
+  // Version 4, variant 1.
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  let hex = ''
+  for (let i = 0; i < bytes.length; i += 1) {
+    hex += bytes[i].toString(16).padStart(2, '0')
+  }
+  return (
+    `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-` +
+    `${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+  )
+}
+
+/**
+ * A v4 UUID from the platform CSPRNG. Returns '' when the environment exposes
+ * no cryptographic randomness at all, so the caller can stay local-only rather
+ * than send a guessable token.
+ */
+export function createApplicationToken(): string {
+  const source = getRandomSource()
+  if (source && typeof source.randomUUID === 'function') {
+    try {
+      const value = source.randomUUID()
+      if (typeof value === 'string' && value) return value
+    } catch {
+      // randomUUID needs a secure context; the byte path below still works.
+    }
+  }
+  if (source && typeof source.getRandomValues === 'function') {
+    try {
+      return formatUuidV4(source.getRandomValues(new Uint8Array(16)))
+    } catch {
+      // Fall through to the local-only path.
+    }
+  }
+  return ''
+}
+
+/** Token persisted for this browser, so a returning applicant can re-read the row. */
+export function readApplicationToken(): string {
+  try {
+    return localStorage.getItem(TOKEN_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+
+/** Token of the most recent submission attempt in this page load ('' if none). */
+export function lastSubmittedToken(): string {
+  return activeToken
+}
+
+function writeApplicationToken(token: string) {
+  try {
+    localStorage.setItem(TOKEN_KEY, token)
+  } catch {
+    // Storage can be full or blocked; the request itself still carries the token.
+  }
+}
+
 export const APPLICATION_STATUS_LABEL: Record<LawyerApplicationStatus, string> = {
   NEW: 'New',
   REVIEWING: 'Reviewing',
@@ -91,6 +187,7 @@ interface ApplicationRow {
   note: string | null
   created_at: string
   reviewed_at: string | null
+  application_token?: string
 }
 
 function toStatus(value: string): LawyerApplicationStatus {
@@ -152,9 +249,33 @@ export async function fetchCloudApplications(): Promise<LawyerApplication[]> {
 export async function pushApplication(
   app: LawyerApplication
 ): Promise<LawyerApplication | null> {
+  const token = createApplicationToken()
+  activeToken = token
+  // No CSPRNG: stay on the local copy instead of sending a weak capability.
+  if (!token || !isCloudApplicationId(token)) return null
+  writeApplicationToken(token)
   const res = await cloudInsert<ApplicationRow>(
     'lawyer_applications',
-    applicationToRow(app)
+    { ...applicationToRow(app), application_token: token },
+    { headers: { [TOKEN_HEADER]: token } }
+  )
+  if (!res.ok || res.data.length === 0) return null
+  return rowToApplication(res.data[0])
+}
+
+/**
+ * Read one application back by presenting its capability token. The row is
+ * invisible without the matching header, so this is the only way an
+ * unauthenticated applicant can see their own submission.
+ */
+export async function fetchApplicationByToken(
+  token: string
+): Promise<LawyerApplication | null> {
+  if (!token || !isCloudApplicationId(token)) return null
+  const res = await cloudSelect<ApplicationRow>(
+    'lawyer_applications',
+    `select=*&application_token=eq.${encodeURIComponent(token)}&limit=1`,
+    { headers: { [TOKEN_HEADER]: token } }
   )
   if (!res.ok || res.data.length === 0) return null
   return rowToApplication(res.data[0])
@@ -166,7 +287,7 @@ export async function pushStatus(
   note?: string
 ): Promise<boolean> {
   // Local ids are not UUIDs; only database rows can be patched.
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+  if (!isCloudApplicationId(id)) {
     return false
   }
   const res = await cloudUpdate<ApplicationRow>(

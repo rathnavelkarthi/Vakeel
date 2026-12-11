@@ -26,8 +26,8 @@ import { getWakilModeLabel } from '../lib/chatApi'
 import { ADVOCATES_LIST } from '../data/mockData'
 import { BrandMark } from '../components/BrandMark'
 import { AmbientBackdrop } from '../components/AmbientBackdrop'
-import { LawyerRequestPanel } from '../components/admin/LawyerRequestPanel'
-import { LawyerApplicationPanel } from '../components/admin/LawyerApplicationPanel'
+import { LawyerRequestPanel } from '../features/admin/LawyerRequestPanel'
+import { LawyerApplicationPanel } from '../features/admin/LawyerApplicationPanel'
 import '../styles/app.css'
 
 const CARD: React.CSSProperties = {
